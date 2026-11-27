@@ -90,6 +90,9 @@ class Tray(QObject):
         controller.statusChanged.connect(self.show_status, Qt.ConnectionType.QueuedConnection)
         window.hiddenToTray.connect(self._explain_hidden)
         self.show_status(controller.status())
+        self._refresh = QTimer(self)
+        self._refresh.timeout.connect(lambda: self.show_status(self._controller.status()))
+        self._refresh.start(5_000)
         self.icon.show()
 
     def show_status(self, status) -> None:

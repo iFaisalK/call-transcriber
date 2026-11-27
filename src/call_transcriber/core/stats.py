@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import date
 from pathlib import Path
 from typing import Callable
 
 from .jsonfile import load_json, save_json
+
+log = logging.getLogger(__name__)
 
 
 class DailyCounter:
@@ -32,4 +35,7 @@ class DailyCounter:
             if self._date != today:
                 self._date, self._count = today, 0
             self._count += 1
-            save_json(self._file, {"date": self._date, "count": self._count})
+            try:
+                save_json(self._file, {"date": self._date, "count": self._count})
+            except OSError as exc:
+                log.warning("Could not save the Done today count: %s", exc)

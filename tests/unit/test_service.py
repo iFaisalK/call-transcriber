@@ -476,3 +476,193 @@ def test_the_computer_is_kept_awake_while_a_file_is_being_transcribed(tmp_path):
     rig.service.step()  # found and transcribed in one step
     assert seen == [True]
     assert rig.awake[-1] is False
+
+
+# --- robustness (from review) ---------------------------------------------------------------
+
+posix_only = pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs POSIX permissions, not root")
+
+
+@posix_only
+def test_a_transcript_that_could_not_be_saved_is_saved_later_without_transcribing_again(rig):
+    rig.add("a.wav")
+    rig.out.chmod(0o500)
+    try:
+        rig.service.step()
+        rig.clock.advance(10)
+        rig.service.step()
+    finally:
+        rig.out.chmod(0o700)
+    rig.clock.advance(30)
+    rig.run_until_idle()
+    assert (rig.out / "a.txt").exists()
+    assert rig.transcriber.calls == ["a.wav"]
+
+
+@posix_only
+def test_a_name_too_long_for_the_disk_fails_that_recording_and_the_queue_moves_on(rig):
+    long_name = "x" * 246 + ".wav"  # fine as a recording, too long once ".txt.partial" is added
+    rig.add(long_name, mtime=1_000)
+    rig.add("b.wav", mtime=2_000)
+    rig.run_until_idle()
+    assert (rig.out / "b.txt").exists()
+    (failure,) = rig.service.failures()
+    assert failure.name == long_name and "too long" in failure.reason
+    assert rig.transcriber.calls.count(long_name) == 1
+
+
+def test_a_file_where_a_transcript_folder_should_be_fails_that_recording_once(rig):
+    rig.out.mkdir(exist_ok=True)
+    (rig.out / "sub").write_text("a file, not a folder")
+    rig.add("sub/a.wav", mtime=1_000)
+    rig.add("b.wav", mtime=2_000)
+    rig.run_until_idle()
+    for _ in range(3):
+        rig.clock.advance(30)
+        rig.service.step()
+    assert rig.transcriber.calls == ["a.wav", "b.wav"]
+    (failure,) = rig.service.failures()
+    assert failure.name == "sub/a.wav" and "folder" in failure.reason
+
+
+@posix_only
+def test_failing_to_save_the_failed_list_does_not_stop_the_work(tmp_path):
+    rig = Rig(tmp_path, FakeTranscriber(errors={"bad.wav": RecordingError("corrupt")}))
+    rig.service.prepare()
+    rig.data.mkdir(parents=True, exist_ok=True)
+    rig.add("bad.wav", mtime=1_000)
+    rig.add("good.wav", mtime=2_000)
+    rig.data.chmod(0o500)
+    try:
+        rig.run_until_idle()
+    finally:
+        rig.data.chmod(0o700)
+    assert (rig.out / "good.txt").exists()
+    assert [f.name for f in rig.service.failures()] == ["bad.wav"]
+
+
+def test_an_unexpected_error_in_the_worker_is_reported_and_work_continues(tmp_path):
+    rig = Rig(tmp_path)
+    service = Service(rig.rec, rig.out, rig.factory, FailureStore(rig.data / "f.json"),
+                      DailyCounter(rig.data / "s.json"), scan_interval=0.05, settle_seconds=0, idle_wait=0.02)
+    real_scan, calls = service._scan, {"n": 0}
+
+    def flaky_scan():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("disk hiccup")
+        real_scan()
+
+    service._scan = flaky_scan
+    rig.add("a.wav")
+    service.start()
+    try:
+        assert wait_for(lambda: (rig.out / "a.txt").exists())
+        assert service.status.state == "running"
+    finally:
+        service.stop(timeout=5)
+
+
+def test_a_file_that_stays_locked_is_eventually_listed_as_unreadable(tmp_path):
+    rig = Rig(tmp_path)
+    rig.service = Service(rig.rec, rig.out, rig.factory, FailureStore(rig.data / "f.json"),
+                          DailyCounter(rig.data / "s.json"), clock=rig.clock, keep_awake=rig.awake.append,
+                          can_open=lambda path: not str(path).endswith("locked.wav"))
+    rig.service.prepare()
+    rig.add("locked.wav")
+    rig.service.step()
+    rig.clock.advance(10 * 60)
+    rig.service.step()
+    assert rig.service.failures() == []  # ten minutes stable but locked: still waiting
+    rig.clock.advance(10)
+    rig.service.step()
+    (failure,) = rig.service.failures()
+    assert "open" in failure.reason
+    assert rig.transcriber.calls == []
+    assert rig.awake[-1] is False
+
+
+def test_a_brief_lock_while_reading_is_retried_not_failed(tmp_path):
+    attempts = {"n": 0}
+
+    def locked_once(path, should_stop):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise PermissionError(13, "The process cannot access the file")
+
+    rig = Rig(tmp_path, FakeTranscriber(on_call=locked_once))
+    rig.service.prepare()
+    rig.add("a.wav")
+    rig.run_until_idle()
+    assert (rig.out / "a.txt").exists()
+    assert rig.service.failures() == []
+
+
+def test_a_file_that_changes_while_being_transcribed_is_redone(tmp_path):
+    def grows_once(path, should_stop):
+        if rig.transcriber.calls.count(path.name) == 1:
+            with open(path, "ab") as handle:
+                handle.write(b"more audio")
+
+    rig = Rig(tmp_path, FakeTranscriber(on_call=grows_once))
+    rig.service.prepare()
+    rig.add("a.wav")
+    rig.run_until_idle()
+    assert rig.transcriber.calls == ["a.wav", "a.wav"]
+    assert (rig.out / "a.txt").exists()
+
+
+@posix_only
+def test_a_subfolder_that_cannot_be_listed_keeps_its_failed_entries(tmp_path):
+    rig = Rig(tmp_path, FakeTranscriber(errors={"bad.wav": RecordingError("corrupt")}))
+    rig.service.prepare()
+    rig.add("sub/bad.wav")
+    rig.run_until_idle()
+    (rig.rec / "sub").chmod(0)
+    try:
+        rig.clock.advance(30)
+        rig.service.step()
+        assert [f.name for f in rig.service.failures()] == ["sub/bad.wav"]
+    finally:
+        (rig.rec / "sub").chmod(0o700)
+    rig.clock.advance(30)
+    rig.run_until_idle()
+    assert rig.transcriber.calls == ["bad.wav"]
+
+
+def test_a_failed_recording_that_later_gets_a_transcript_leaves_the_list(tmp_path):
+    rig = Rig(tmp_path, FakeTranscriber(errors={"bad.wav": RecordingError("corrupt")}))
+    rig.service.prepare()
+    rig.add("bad.wav")
+    rig.run_until_idle()
+    (rig.out / "bad.txt").write_text("transcribed by hand", encoding="utf-8")
+    rig.clock.advance(30)
+    rig.service.step()
+    assert rig.service.failures() == []
+
+
+def test_a_transcripts_folder_on_a_missing_share_is_reported_not_created(tmp_path):
+    rig = Rig(tmp_path)
+    rig.service = Service(rig.rec, tmp_path / "share-offline" / "out", rig.factory,
+                          FailureStore(rig.data / "f.json"), DailyCounter(rig.data / "s.json"), clock=rig.clock)
+    rig.service.prepare()
+    rig.add("a.wav")
+    rig.service.step()
+    assert "transcripts folder" in rig.service.status.message.lower()
+    assert not (tmp_path / "share-offline").exists()
+
+
+def test_the_engine_is_closed_when_the_worker_stops(tmp_path):
+    closed = []
+
+    class Closable(FakeTranscriber):
+        def close(self):
+            closed.append(True)
+
+    rig = Rig(tmp_path, Closable())
+    service = Service(rig.rec, rig.out, rig.factory, FailureStore(rig.data / "f.json"),
+                      DailyCounter(rig.data / "s.json"), scan_interval=0.05, settle_seconds=0, idle_wait=0.02)
+    service.start()
+    assert wait_for(lambda: service.status.state == "running")
+    service.stop(timeout=5)
+    assert closed == [True]

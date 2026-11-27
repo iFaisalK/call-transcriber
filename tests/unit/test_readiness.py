@@ -131,3 +131,24 @@ def test_a_file_locked_by_its_writer_on_windows_cannot_be_opened(tmp_path):
     finally:
         ctypes.windll.kernel32.CloseHandle(handle)
     assert can_open_for_reading(f)
+
+
+def test_a_stable_file_that_never_opens_is_reported_unreadable_after_ten_minutes():
+    clock = FakeClock()
+    checker = ReadinessChecker(settle_seconds=10, clock=clock, can_open=lambda p: False)
+    assert checker.check("a.wav", 1, 1) == "wait"
+    clock.advance(10 + 599)
+    assert checker.check("a.wav", 1, 1) == "wait"
+    clock.advance(1)
+    assert checker.check("a.wav", 1, 1) == "unreadable"
+
+
+def test_observing_does_not_open_and_too_soon_covers_the_settle_time():
+    opened = []
+    clock = FakeClock()
+    checker = ReadinessChecker(settle_seconds=10, clock=clock, can_open=lambda p: opened.append(p) or True)
+    checker.observe("a.wav", 1, 1)
+    assert opened == [] and checker.too_soon("a.wav")
+    clock.advance(10)
+    assert not checker.too_soon("a.wav")
+    assert checker.check("a.wav", 1, 1) == "ready"

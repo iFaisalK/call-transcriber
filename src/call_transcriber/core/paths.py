@@ -55,13 +55,16 @@ def _is_same_or_inside(inner: str, outer: str) -> bool:
     return inner.startswith(outer_with_sep)
 
 
-def folder_problem(recordings: Path | None, transcripts: Path | None) -> str | None:
-    """Return a message for staff if the folder pair is unusable, or None if it is fine."""
+def folder_problem(recordings: Path | None, transcripts: Path | None, must_exist: bool = True) -> str | None:
+    """Return a message for staff if the folder pair is unusable, or None if it is fine.
+
+    must_exist=False skips the existence check (resuming before a network drive is connected).
+    """
     if not recordings:
         return "Choose a recordings folder."
     if not transcripts:
         return "Choose a transcripts folder."
-    if not Path(recordings).is_dir():
+    if must_exist and not Path(recordings).is_dir():
         return f"The recordings folder cannot be found: {recordings}"
     rec, out = _comparable(Path(recordings)), _comparable(Path(transcripts))
     if rec == out:

@@ -5,6 +5,7 @@ The model is loaded once (when the user presses Start) and reused for every file
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,3 +102,138 @@ def _short(exc: Exception) -> str:
     """PyAV's message without its numeric error code or the file path it appends."""
     text = re.sub(r"^\[Errno -?\d+\]\s*", "", str(exc))
     return text.split(": '", 1)[0][:200]
+
+
+# --- running the engine in a child process ----------------------------------------------------
+#
+# faster-whisper cannot be interrupted while it prepares or decodes a stretch of audio (on a
+# long call that can take 20 s or more). Running it in a child process lets Stop and Quit take
+# effect at once: the child is simply ended. It also means a native crash on a malformed file
+# only ends the child; that file goes to the Failed list and the next file gets a fresh child.
+
+POLL_SECONDS = 0.1
+CRASHED = "The transcription engine crashed on this file (it may be damaged or unusual)."
+
+
+def serve_requests(conn, transcriber) -> None:
+    """Child side: transcribe each path received until the parent hangs up."""
+    while True:
+        try:
+            path = conn.recv()
+        except (EOFError, OSError):
+            return
+        try:
+            result = transcriber.transcribe(Path(path), lambda: False)
+            reply = ("ok", result.duration, [(s.start, s.end, s.text) for s in result.segments])
+        except RecordingError as exc:
+            reply = ("recording", str(exc))
+        except FileNotFoundError as exc:
+            reply = ("missing", str(exc))
+        except OSError as exc:
+            reply = ("oserror", exc.errno, exc.strerror or str(exc), type(exc).__name__)
+        except Exception as exc:
+            reply = ("error", f"{type(exc).__name__}: {exc}")
+        conn.send(reply)
+
+
+def whisper_child(conn, model_dir, model_name, offline) -> None:
+    """Child process entry point: load the model once, then serve requests."""
+    if offline:
+        from .selftest import offline_guard
+
+        offline_guard().__enter__()  # for the rest of this process's life
+    try:
+        transcriber = Transcriber(load_whisper_model(Path(model_dir)), model_name)
+    except Exception as exc:
+        conn.send(("error", str(exc)))
+        return
+    conn.send(("ready", os.getpid()))
+    serve_requests(conn, transcriber)
+
+
+_OS_ERRORS = {cls.__name__: cls for cls in (PermissionError, IsADirectoryError, NotADirectoryError,
+                                             TimeoutError, ConnectionError, InterruptedError)}
+
+
+class SubprocessTranscriber:
+    """Same interface as Transcriber, but the engine runs in a child process that Stop can end."""
+
+    def __init__(self, model_dir: Path, model_name: str, child=whisper_child, offline: bool = False):
+        self.model_name = model_name
+        self._model_dir = str(model_dir)
+        self._child = child
+        self._offline = offline
+        self._proc = None
+        self._conn = None
+        self._start_child()
+
+    def _start_child(self) -> None:
+        import multiprocessing
+
+        context = multiprocessing.get_context("spawn")
+        parent_end, child_end = context.Pipe()
+        proc = context.Process(target=self._child, name="transcription-engine", daemon=True,
+                               args=(child_end, self._model_dir, self.model_name, self._offline))
+        proc.start()
+        child_end.close()
+        self._proc, self._conn = proc, parent_end
+        try:
+            reply = parent_end.recv()
+        except EOFError:
+            reply = ("error", "the transcription engine did not start")
+        if reply[0] != "ready":
+            self._kill()
+            raise RuntimeError(reply[1])
+
+    def is_alive(self) -> bool:
+        return self._proc is not None and self._proc.is_alive()
+
+    def _kill(self) -> None:
+        proc, conn = self._proc, self._conn
+        self._proc = self._conn = None
+        if conn is not None:
+            conn.close()
+        if proc is not None:
+            proc.kill()
+            proc.join(5)
+
+    def close(self) -> None:
+        """End the engine. When idle it exits by itself once the pipe closes (cleanly releasing
+        its resources); it is only killed if it does not."""
+        proc, conn = self._proc, self._conn
+        self._proc = self._conn = None
+        if conn is not None:
+            conn.close()
+        if proc is not None:
+            proc.join(5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(5)
+
+    def transcribe(self, path: Path, should_stop: Callable[[], bool]) -> TranscriptionResult:
+        if should_stop():
+            raise StopRequested()
+        if not self.is_alive():
+            self._start_child()  # after a crash on the previous file
+        try:
+            self._conn.send(str(path))
+            while not self._conn.poll(POLL_SECONDS):
+                if should_stop():
+                    self._kill()
+                    raise StopRequested()
+                if not self._proc.is_alive() and not self._conn.poll(0):
+                    raise EOFError
+            reply = self._conn.recv()
+        except (EOFError, BrokenPipeError, ConnectionResetError):
+            self._kill()
+            raise RecordingError(CRASHED) from None
+        kind = reply[0]
+        if kind == "ok":
+            return TranscriptionResult(reply[1], [Segment(*s) for s in reply[2]])
+        if kind == "recording":
+            raise RecordingError(reply[1])
+        if kind == "missing":
+            raise FileNotFoundError(reply[1])
+        if kind == "oserror":
+            raise _OS_ERRORS.get(reply[3], OSError)(reply[1], reply[2])
+        raise RuntimeError(reply[1])

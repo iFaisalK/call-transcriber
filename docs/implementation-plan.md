@@ -50,3 +50,8 @@ packaging/         PyInstaller spec, Inno Setup script, dmg script, licence coll
 - A transcripts folder that cannot be written (network share down) is not the recording's fault:
   the file stays queued and is retried, it is not added to Failed.
 - Windows installer installs per user (no admin rights needed).
+- The engine runs in a child process (loaded once per Start). Measured: faster-whisper cannot be
+  interrupted while it prepares a long file (Stop took 21 s on a 60-minute call in-process);
+  ending the child makes Stop take under a second, and a decoder crash only fails that file.
+- A recording that stays unchanged but cannot be opened for 10 minutes is listed as failed
+  ("unreadable"); brief locks are retried.

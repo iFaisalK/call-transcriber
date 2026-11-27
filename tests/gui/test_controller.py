@@ -195,3 +195,17 @@ def test_autostart_entry_is_refreshed_on_launch_in_case_the_app_moved(env):
     auto = FakeAutostart()
     make_controller(tmp_path, autostart=auto, settings=Settings(autostart=True))
     assert auto.calls == ["enable"]
+
+
+def test_relaunch_resumes_even_if_the_recordings_share_is_not_mounted_yet(env):
+    # After a reboot the app can start before the network drive is connected.
+    tmp_path, rec, out = env
+    share = tmp_path / "share" / "recordings"
+    c = make_controller(tmp_path, settings=Settings(str(share), str(out), was_running=True))
+    assert c.resume_if_needed() is True
+    assert pump_until(lambda: c.status().state == "running" and c.status().message)
+    assert "recordings folder" in c.status().message.lower()
+    share.mkdir(parents=True)
+    (share / "a.wav").write_bytes(b"x")
+    assert pump_until(lambda: (out / "a.txt").exists())
+    c.shutdown(timeout=5)

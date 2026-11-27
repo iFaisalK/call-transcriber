@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 from .. import __version__
-from .engine import Transcriber, load_whisper_model
+from .engine import SubprocessTranscriber
 from .failures import FailureStore
 from .models import MODELS, find_model
 from .service import Service
@@ -71,14 +71,14 @@ def run_self_test(bundled_models_dir: Path, report: Callable[[str], None] = prin
         (rec / "corrupt.wav").write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt " + bytes(range(256)) * 40)
 
         started = time.monotonic()
-        try:
-            model = load_whisper_model(model_dir)
+        try:  # the same child-process engine the app uses, with the network blocked there too
+            engine = SubprocessTranscriber(model_dir, spec.model_name, offline=True)
         except Exception as exc:
             report(f"FAIL: could not load the model: {exc}")
             return 1
-        report(f"Model {spec.model_name} loaded in {time.monotonic() - started:.1f} s")
+        report(f"Engine process started and model {spec.model_name} loaded in {time.monotonic() - started:.1f} s")
 
-        service = Service(rec, out, lambda: Transcriber(model, spec.model_name),
+        service = Service(rec, out, lambda: engine,
                           FailureStore(root / "failures.json"), DailyCounter(root / "stats.json"),
                           scan_interval=0.2, settle_seconds=0, idle_wait=0.1)
         started = time.monotonic()

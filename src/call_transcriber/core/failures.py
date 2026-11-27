@@ -6,6 +6,7 @@ If the file changes, it is tried again.
 
 from __future__ import annotations
 
+import logging
 import threading
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Callable
 
 from .jsonfile import load_json, save_json
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -39,7 +42,10 @@ class FailureStore:
                     continue
 
     def _save(self) -> None:
-        save_json(self._file, {path: asdict(f) for path, f in self._items.items()})
+        try:
+            save_json(self._file, {path: asdict(f) for path, f in self._items.items()})
+        except OSError as exc:  # keep working from memory; the next change saves again
+            log.warning("Could not save the Failed list to %s: %s", self._file, exc)
 
     def record(self, path: str, name: str, reason: str, size: int, mtime_ns: int,
                when: datetime | None = None) -> None:

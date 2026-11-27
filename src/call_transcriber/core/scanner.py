@@ -13,8 +13,9 @@ from .transcript import transcript_owner
 
 log = logging.getLogger(__name__)
 
-_SKIPPED_FOLDER_PREFIXES = (".", "$", "@", "#")
-_SKIPPED_FOLDERS = {"system volume information"}
+# Hidden folders, plus the recycle bins and snapshot folders of Windows and common NAS boxes.
+_SKIPPED_FOLDERS = {"$recycle.bin", "recycler", "system volume information", "@eadir", "#recycle",
+                    "@recycle", "#snapshot", "~snapshot"}
 
 
 @dataclass(frozen=True)
@@ -33,25 +34,29 @@ class TranscriptStatus:
 
 
 def _skip_folder(name: str) -> bool:
-    return name.startswith(_SKIPPED_FOLDER_PREFIXES) or name.casefold() in _SKIPPED_FOLDERS
+    return name.startswith(".") or name.casefold() in _SKIPPED_FOLDERS
 
 
-def scan_recordings(root: Path) -> list[Recording]:
-    """Every recording under `root`, oldest first. Raises OSError if `root` cannot be listed."""
+def scan_recordings(root: Path, problems: list[Path] | None = None) -> list[Recording]:
+    """Every recording under `root`, oldest first. Raises OSError if `root` cannot be listed.
+
+    Subfolders that cannot be listed are skipped and appended to `problems`.
+    """
     root = Path(root)
     found: list[Recording] = []
-    _scan_folder(root, root, found, top=True)
+    _scan_folder(root, root, found, top=True, problems=problems if problems is not None else [])
     found.sort(key=lambda r: (r.mtime_ns, r.rel))
     return found
 
 
-def _scan_folder(root: Path, folder: Path, found: list[Recording], top: bool) -> None:
+def _scan_folder(root: Path, folder: Path, found: list[Recording], top: bool, problems: list[Path]) -> None:
     try:
         entries = list(os.scandir(folder))
     except OSError as exc:
         if top:
             raise
         log.warning("Cannot list folder %s: %s", folder, exc)
+        problems.append(folder)
         return
 
     here: list[Recording] = []
@@ -59,7 +64,7 @@ def _scan_folder(root: Path, folder: Path, found: list[Recording], top: bool) ->
         try:
             if entry.is_dir(follow_symlinks=False):
                 if not _skip_folder(entry.name):
-                    _scan_folder(root, Path(entry.path), found, top=False)
+                    _scan_folder(root, Path(entry.path), found, top=False, problems=problems)
             elif is_audio_file(entry.name) and entry.is_file():
                 st = entry.stat()
                 rel = Path(entry.path).relative_to(root).as_posix()

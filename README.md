@@ -93,7 +93,7 @@ in the **system tray** next to the clock (Windows; you may need to click the **^
 it) or in the **menu bar** at the top of the screen (Mac). Click the icon for **Open**,
 **Start/Stop** and **Quit**.
 
-- **Stop** pauses within a few seconds. A recording that was half done is started again from
+- **Stop** takes effect at once. A recording that was half done is started again from
   the beginning next time; no half-written transcript is ever left behind.
 - **Quit** closes the app. If it was running, it carries on where it left off the next time
   you open it.
@@ -184,7 +184,9 @@ Your transcripts are never deleted.
 
 - Python 3.12, [faster-whisper](https://github.com/SYSTRAN/faster-whisper) 1.2.1 on CPU
   (`compute_type="int8"`, `cpu_threads=4`, `language="en"`, `beam_size=5`, `vad_filter=True`).
-  The model is loaded once per Start.
+  The engine runs in a child process, loaded once per Start; Stop and Quit end that process, so
+  they take effect at once even in the middle of a long call, and a crash inside the audio
+  decoder only fails that one file.
 - `src/call_transcriber/core/`: plain Python, no Qt (a test enforces this): scanning,
   readiness check, skip-if-done, transcript writing, the Failed list, model downloads,
   keep-awake, start at login, the self-test, and the worker thread (`service.py`).

@@ -185,3 +185,24 @@ def test_status_can_use_the_listing_cache(folders):
     make_file(out / "a.txt")
     (r,) = scan_recordings(rec)
     assert transcript_status(rec, out, r, exists=ListingCache().exists).done
+
+
+@pytest.mark.parametrize("folder", ["#2024", "@team", "$archive"])
+def test_ordinary_folders_with_symbol_names_are_scanned(folders, folder):
+    rec, _ = folders
+    make_file(rec / folder / "a.wav")
+    assert [r.rel for r in scan_recordings(rec)] == [f"{folder}/a.wav"]
+
+
+def test_folders_that_cannot_be_listed_are_reported(folders):
+    rec, _ = folders
+    make_file(rec / "sub" / "a.wav")
+    if os.name == "nt" or os.geteuid() == 0:
+        pytest.skip("needs POSIX permissions, not root")
+    (rec / "sub").chmod(0)
+    try:
+        problems = []
+        assert scan_recordings(rec, problems=problems) == []
+        assert problems == [rec / "sub"]
+    finally:
+        (rec / "sub").chmod(0o700)

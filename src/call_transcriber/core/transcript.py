@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 from dataclasses import dataclass
 from datetime import datetime
@@ -10,6 +11,10 @@ from typing import Iterable
 
 PARTIAL_SUFFIX = ".partial"
 _OWNER_PREFIX = "Recording: "
+
+
+class TranscriptExists(FileExistsError):
+    """The transcript is already there (it is never overwritten)."""
 
 
 @dataclass(frozen=True)
@@ -59,12 +64,17 @@ def transcript_owner(path: Path) -> str | None:
 def write_transcript_atomically(target: Path, text: str) -> None:
     """Write to '<name>.partial' then rename, so readers only ever see a complete transcript.
 
-    Never replaces an existing transcript (raises FileExistsError).
+    Never replaces an existing transcript (raises TranscriptExists).
+    Raises NotADirectoryError if a file is in the way of the transcript's folder.
     """
     target = Path(target)
     if target.exists():
-        raise FileExistsError(target)
-    target.parent.mkdir(parents=True, exist_ok=True)
+        raise TranscriptExists(str(target))
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except (FileExistsError, NotADirectoryError):
+        raise NotADirectoryError(errno.ENOTDIR, "A file is in the way of the transcript folder",
+                                 str(target.parent)) from None
     temp = target.with_name(target.name + PARTIAL_SUFFIX)
     try:
         with open(temp, "w", encoding="utf-8") as handle:
@@ -72,7 +82,7 @@ def write_transcript_atomically(target: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         if target.exists():
-            raise FileExistsError(target)
+            raise TranscriptExists(str(target))
         os.rename(temp, target)
     except BaseException:
         try:

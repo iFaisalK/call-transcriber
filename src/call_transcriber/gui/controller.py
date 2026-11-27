@@ -10,7 +10,7 @@ from typing import Callable
 from PySide6.QtCore import QObject, Signal
 
 from ..core.autostart import Autostart
-from ..core.engine import Transcriber, load_whisper_model
+from ..core.engine import SubprocessTranscriber
 from ..core.failures import FailureStore
 from ..core.models import MODELS, DownloadCancelled, DownloadError, ModelSpec, download_model, find_model
 from ..core.paths import folder_problem
@@ -22,8 +22,9 @@ from ..core.stats import DailyCounter
 log = logging.getLogger(__name__)
 
 
-def _real_transcriber_factory(model_dir: Path, spec: ModelSpec) -> Callable[[], Transcriber]:
-    return lambda: Transcriber(load_whisper_model(model_dir), spec.model_name)
+def _real_transcriber_factory(model_dir: Path, spec: ModelSpec) -> Callable[[], SubprocessTranscriber]:
+    """The engine runs in a child process, loaded once per Start, so Stop is immediate."""
+    return lambda: SubprocessTranscriber(model_dir, spec.model_name)
 
 
 class Controller(QObject):
@@ -128,13 +129,18 @@ class Controller(QObject):
     def failures(self):
         return self.failure_store.all()
 
-    def start(self) -> str | None:
-        """Start transcribing. Returns a message for staff if it cannot start."""
+    def start(self, must_exist: bool = True) -> str | None:
+        """Start transcribing. Returns a message for staff if it cannot start.
+
+        must_exist=False lets it start while the recordings folder is not reachable yet
+        (a network drive that connects after login); the worker reports it and keeps trying.
+        """
         if self._service is not None and self._service.status.state != "stopped":
             return None
         problem = folder_problem(
             Path(self.settings.recordings_dir) if self.settings.recordings_dir else None,
             Path(self.settings.transcripts_dir) if self.settings.transcripts_dir else None,
+            must_exist=must_exist,
         )
         if problem:
             return problem
@@ -177,7 +183,7 @@ class Controller(QObject):
     def resume_if_needed(self) -> bool:
         if not self.settings.was_running:
             return False
-        problem = self.start()
+        problem = self.start(must_exist=False)
         if problem:
             log.warning("Could not resume: %s", problem)
             return False
