@@ -1,0 +1,22 @@
+{
+  "sample.flac": [
+    "thank you for calling",
+    "account"
+  ],
+  "sample.m4a": [
+    "thank you for calling",
+    "account"
+  ],
+  "sample.mp3": [
+    "thank you for calling",
+    "account"
+  ],
+  "sample.ogg": [
+    "thank you for calling",
+    "account"
+  ],
+  "sample.wav": [
+    "thank you for calling",
+    "account"
+  ]
+}

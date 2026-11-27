@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "call-transcriber"
+version = "1.0.0"
+description = "Transcribes call recordings locally with Whisper for compliance."
+requires-python = ">=3.10"
+dependencies = [
+    "faster-whisper==1.2.1",
+    "av>=15,<19",  # PyAV 19 removed an argument faster-whisper 1.2.1 passes
+    "PySide6-Essentials>=6.8",
+    "truststore>=0.9",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pyinstaller>=6.10"]
+
+[project.scripts]
+call-transcriber = "call_transcriber.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+call_transcriber = ["resources/*", "resources/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: runs the real Whisper model (slow, needs build/models/small.en)",
+]

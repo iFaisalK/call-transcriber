@@ -1,0 +1,443 @@
+"""The main window and the Failed list."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QRadioButton,
+    QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import APP_NAME
+from ..core.models import MODELS
+from ..core.service import Status
+from .controller import Controller
+
+_STATE_TEXT = {"stopped": "Stopped", "starting": "Starting…", "running": "Running", "stopping": "Stopping…"}
+_STATE_COLOUR = {"stopped": "#8A8F98", "starting": "#D97706", "running": "#16A34A", "stopping": "#D97706"}
+_HINTS = {
+    "fast": "Quickest, least accurate.",
+    "standard": "Recommended: a good balance of speed and accuracy.",
+    "best": "Most accurate, about twice as slow as Standard.",
+}
+
+
+def _size(n: int) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
+
+
+def _section(text: str) -> QLabel:
+    label = QLabel(text.upper())
+    font = label.font()
+    font.setPointSizeF(font.pointSizeF() * 0.85)
+    font.setWeight(QFont.Weight.DemiBold)
+    font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 108)
+    label.setFont(font)
+    label.setStyleSheet("color: palette(placeholder-text);")
+    return label
+
+
+class PathLabel(QLabel):
+    """Shows a folder path shortened in the middle to fit; the full path is in the tooltip."""
+
+    def __init__(self):
+        super().__init__()
+        self._full = ""
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(240)
+
+    def text(self) -> str:  # the full path, whatever is displayed
+        return self._full
+
+    def setText(self, text: str) -> None:
+        self._full = text
+        self.setToolTip(text)
+        self._elide()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self) -> None:
+        shown = self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideMiddle, max(self.width(), 40))
+        super().setText(shown)
+
+
+class FailedDialog(QDialog):
+    def __init__(self, failures, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Failed recordings")
+        self.resize(720, 360)
+        layout = QVBoxLayout(self)
+        intro = QLabel("These recordings could not be transcribed. Each is tried again only if the file changes.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        self.table = QTableWidget(len(failures), 3)
+        self.table.setHorizontalHeaderLabels(["Recording", "Reason", "When"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        for row, f in enumerate(failures):
+            when = f.failed_at.replace("T", " ")
+            for col, text in enumerate((f.name, f.reason, when)):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                self.table.setItem(row, col, item)
+        layout.addWidget(self.table)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+class MainWindow(QWidget):
+    hiddenToTray = Signal()
+
+    def __init__(self, controller: Controller):
+        super().__init__()
+        self.controller = controller
+        self._state = "stopped"
+        self._allow_close = False
+        self._told_about_tray = False
+        self.setWindowTitle(APP_NAME)
+        self.setMinimumWidth(560)
+        self.resize(640, 10)
+        self._build()
+        self._load_settings()
+        controller.statusChanged.connect(self.show_status, Qt.ConnectionType.QueuedConnection)
+        controller.downloadProgress.connect(self._download_progress, Qt.ConnectionType.QueuedConnection)
+        controller.downloadFinished.connect(self._download_finished, Qt.ConnectionType.QueuedConnection)
+        self.show_status(controller.status())
+        self._refresh = QTimer(self)
+        self._refresh.timeout.connect(lambda: self.show_status(self.controller.status()))
+        self._refresh.start(30_000)  # "Done today" rolls over at midnight even when idle
+
+    # --- layout --------------------------------------------------------------------------------
+
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 20, 24, 20)
+        outer.setSpacing(6)
+
+        title = QLabel(APP_NAME)
+        font = title.font()
+        font.setPointSizeF(font.pointSizeF() * 1.6)
+        font.setWeight(QFont.Weight.Bold)
+        title.setFont(font)
+        outer.addWidget(title)
+        subtitle = QLabel("Writes a transcript of every call recording. Everything stays on this computer.")
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet("color: palette(placeholder-text);")
+        outer.addWidget(subtitle)
+        outer.addSpacing(14)
+
+        # Folders
+        outer.addWidget(_section("Folders"))
+        folders = QGridLayout()
+        folders.setHorizontalSpacing(12)
+        folders.setColumnStretch(1, 1)
+        self.recordings_path, self.change_recordings = self._folder_row(folders, 0, "Recordings")
+        self.transcripts_path, self.change_transcripts = self._folder_row(folders, 1, "Transcripts")
+        self.change_recordings.clicked.connect(self._choose_recordings)
+        self.change_transcripts.clicked.connect(self._choose_transcripts)
+        outer.addLayout(folders)
+        outer.addSpacing(14)
+
+        # Accuracy
+        outer.addWidget(_section("Accuracy"))
+        row = QHBoxLayout()
+        self.accuracy_group = QButtonGroup(self)
+        self.accuracy_buttons: dict[str, QRadioButton] = {}
+        for key, spec in MODELS.items():
+            button = QRadioButton(spec.label)
+            self.accuracy_group.addButton(button)
+            self.accuracy_buttons[key] = button
+            button.clicked.connect(lambda checked=False, k=key: self._accuracy_clicked(k))
+            row.addWidget(button)
+            row.addSpacing(10)
+        row.addStretch(1)
+        outer.addLayout(row)
+        self.accuracy_hint = QLabel()
+        self.accuracy_hint.setWordWrap(True)
+        self.accuracy_hint.setStyleSheet("color: palette(placeholder-text);")
+        outer.addWidget(self.accuracy_hint)
+
+        self.download_box = QWidget()
+        download = QHBoxLayout(self.download_box)
+        download.setContentsMargins(0, 4, 0, 0)
+        self.download_label = QLabel()
+        self.download_bar = QProgressBar()
+        self.download_bar.setRange(0, 1000)
+        self.download_bar.setTextVisible(False)
+        self.download_cancel = QPushButton("Cancel")
+        self.download_cancel.clicked.connect(self.controller.cancel_download)
+        download.addWidget(self.download_label)
+        download.addWidget(self.download_bar, 1)
+        download.addWidget(self.download_cancel)
+        self.download_box.hide()
+        outer.addWidget(self.download_box)
+        outer.addSpacing(16)
+
+        # Start / Stop
+        run = QHBoxLayout()
+        self.start_button = QPushButton("Start")
+        self.start_button.setMinimumWidth(130)
+        self.start_button.setMinimumHeight(36)
+        self.start_button.setDefault(True)
+        self.start_button.clicked.connect(self._start_stop)
+        run.addWidget(self.start_button)
+        run.addSpacing(12)
+        self.status_dot = QLabel("●")
+        run.addWidget(self.status_dot)
+        self.status_label = QLabel()
+        bold = self.status_label.font()
+        bold.setWeight(QFont.Weight.DemiBold)
+        self.status_label.setFont(bold)
+        run.addWidget(self.status_label)
+        run.addStretch(1)
+        outer.addLayout(run)
+        outer.addSpacing(10)
+
+        # Counts
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
+        outer.addWidget(line)
+        counts = QGridLayout()
+        counts.setHorizontalSpacing(16)
+        counts.setVerticalSpacing(6)
+        counts.setColumnStretch(2, 1)
+        self.now_value = self._count_row(counts, 0, "Now")
+        self.waiting_value = self._count_row(counts, 1, "Waiting")
+        self.done_value = self._count_row(counts, 2, "Done today")
+        self.failed_value = self._count_row(counts, 3, "Failed")
+        self.now_value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.show_failed_button = QPushButton("Show")
+        self.show_failed_button.clicked.connect(self._show_failed)
+        failed_cell = QHBoxLayout()
+        failed_cell.addWidget(self.failed_value)
+        failed_cell.addSpacing(8)
+        failed_cell.addWidget(self.show_failed_button)
+        failed_cell.addStretch(1)
+        counts.addLayout(failed_cell, 3, 1, 1, 2)
+        outer.addLayout(counts)
+
+        self.message_label = QLabel()
+        self.message_label.setWordWrap(True)
+        self.message_label.setStyleSheet(
+            "background: #FEF3C7; color: #78350F; border: 1px solid #F59E0B; border-radius: 6px; padding: 6px 10px;")
+        self.message_label.hide()
+        outer.addSpacing(6)
+        outer.addWidget(self.message_label)
+        outer.addSpacing(10)
+
+        self.locked_hint = QLabel("Stop to change folders or accuracy.")
+        self.locked_hint.setStyleSheet("color: palette(placeholder-text);")
+        self.locked_hint.hide()
+        outer.addWidget(self.locked_hint)
+
+        self.autostart_check = QCheckBox("Start automatically when the computer starts")
+        self.autostart_check.toggled.connect(self._autostart_toggled)
+        outer.addWidget(self.autostart_check)
+        outer.addStretch(1)
+
+    def _folder_row(self, grid: QGridLayout, row: int, name: str):
+        grid.addWidget(QLabel(name), row, 0)
+        path = PathLabel()
+        grid.addWidget(path, row, 1)
+        button = QPushButton("Change…")
+        grid.addWidget(button, row, 2)
+        return path, button
+
+    def _count_row(self, grid: QGridLayout, row: int, name: str) -> QLabel:
+        label = QLabel(name)
+        label.setStyleSheet("color: palette(placeholder-text);")
+        grid.addWidget(label, row, 0)
+        value = QLabel()
+        if name != "Failed":
+            grid.addWidget(value, row, 1, 1, 2)
+        return value
+
+    # --- showing state ---------------------------------------------------------------------------
+
+    def _load_settings(self) -> None:
+        s = self.controller.settings
+        self._show_path(self.recordings_path, s.recordings_dir)
+        self._show_path(self.transcripts_path, s.transcripts_dir)
+        self.accuracy_buttons[s.accuracy].setChecked(True)
+        self._update_hint(s.accuracy)
+        self.autostart_check.blockSignals(True)
+        self.autostart_check.setChecked(s.autostart)
+        self.autostart_check.blockSignals(False)
+
+    @staticmethod
+    def _show_path(label: QLabel, path: str | None) -> None:
+        if path:
+            label.setText(path)
+            label.setStyleSheet("")
+        else:
+            label.setText("Not chosen yet")
+            label.setStyleSheet("color: palette(placeholder-text); font-style: italic;")
+
+    def _update_hint(self, key: str) -> None:
+        spec = MODELS[key]
+        hint = _HINTS[key]
+        if not self.controller.model_available(key):
+            hint += f" Needs internet once to download ({_size(spec.download_size)})."
+        self.accuracy_hint.setText(hint)
+
+    def show_status(self, status: Status) -> None:
+        self._state = status.state
+        self.status_label.setText(_STATE_TEXT[status.state])
+        self.status_dot.setStyleSheet(f"color: {_STATE_COLOUR[status.state]};")
+        self.now_value.setText(status.current or "Nothing")
+        self.waiting_value.setText(str(status.waiting))
+        self.done_value.setText(str(status.done_today))
+        self.failed_value.setText(str(status.failed))
+        self.show_failed_button.setEnabled(status.failed > 0)
+        if status.message:
+            self.message_label.setText(status.message)
+            self.message_label.show()
+        else:
+            self.message_label.hide()
+        stopped = status.state == "stopped"
+        self.start_button.setText("Start" if stopped else "Stop")
+        self.start_button.setEnabled(status.state != "stopping" and not self.controller.is_downloading)
+        editable = stopped and not self.controller.is_downloading
+        for w in (self.change_recordings, self.change_transcripts, *self.accuracy_buttons.values()):
+            w.setEnabled(editable)
+        self.locked_hint.setVisible(not stopped)
+
+    # --- actions -----------------------------------------------------------------------------------
+
+    def _choose(self, title: str, current: str | None) -> Path | None:
+        start = current or str(Path.home())
+        chosen = QFileDialog.getExistingDirectory(self, title, start)
+        return Path(chosen) if chosen else None
+
+    def _choose_recordings(self) -> None:
+        path = self._choose("Choose the recordings folder", self.controller.settings.recordings_dir)
+        if path is None:
+            return
+        problem = self.controller.set_recordings_dir(path)
+        if problem:
+            QMessageBox.warning(self, APP_NAME, problem)
+        self._load_settings()
+
+    def _choose_transcripts(self) -> None:
+        path = self._choose("Choose the transcripts folder", self.controller.settings.transcripts_dir)
+        if path is None:
+            return
+        problem = self.controller.set_transcripts_dir(path)
+        if problem:
+            QMessageBox.warning(self, APP_NAME, problem)
+        self._load_settings()
+
+    def _start_stop(self) -> None:
+        if self._state == "stopped":
+            problem = self.controller.start()
+            if problem:
+                QMessageBox.warning(self, APP_NAME, problem)
+            self.show_status(self.controller.status())
+        else:
+            self.controller.stop()
+            self.show_status(self.controller.status())
+
+    def toggle_running(self) -> None:
+        self._start_stop()
+
+    def _accuracy_clicked(self, key: str) -> None:
+        current = self.controller.settings.accuracy
+        if key == current:
+            return
+        if self.controller.set_accuracy(key):
+            self._update_hint(key)
+            return
+        self.accuracy_buttons[current].setChecked(True)  # until the download succeeds
+        spec = MODELS[key]
+        answer = QMessageBox.question(
+            self, APP_NAME,
+            f"The {spec.label} model needs to be downloaded once ({_size(spec.download_size)}).\n\n"
+            "This needs an internet connection this one time. After that it works offline.\n\n"
+            "Download it now?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.download_label.setText(f"Downloading {spec.label}…")
+        self.download_bar.setValue(0)
+        self.download_box.show()
+        self.controller.download(key)
+        self.show_status(self.controller.status())
+
+    def _download_progress(self, done, total) -> None:
+        if total:
+            self.download_bar.setValue(int(done * 1000 / total))
+            self.download_label.setText(f"Downloading: {_size(done)} of {_size(total)}")
+
+    def _download_finished(self, key: str, error: str) -> None:
+        self.download_box.hide()
+        self._load_settings()
+        self.show_status(self.controller.status())
+        if error:
+            QMessageBox.warning(self, APP_NAME, error)
+        else:
+            QMessageBox.information(self, APP_NAME, f"The {MODELS[key].label} model is ready and selected.")
+
+    def _show_failed(self) -> None:
+        FailedDialog(self.controller.failures(), self).exec()
+
+    def _autostart_toggled(self, on: bool) -> None:
+        problem = self.controller.set_autostart(on)
+        if problem:
+            QMessageBox.warning(self, APP_NAME, problem)
+            self._load_settings()
+
+    # --- window behaviour -----------------------------------------------------------------------------
+
+    def bring_to_front(self) -> None:
+        self.show()
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.raise_()
+        self.activateWindow()
+
+    def allow_close(self) -> None:
+        self._allow_close = True
+
+    def closeEvent(self, event) -> None:
+        if self._allow_close:
+            event.accept()
+            return
+        event.ignore()
+        self.hide()
+        if not self._told_about_tray:
+            self._told_about_tray = True
+            self.hiddenToTray.emit()
+
+
+def tray_place() -> str:
+    return "menu bar" if sys.platform == "darwin" else "system tray (by the clock)"
