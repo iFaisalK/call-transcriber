@@ -28,14 +28,24 @@ class FakeAutostart:
         return self.enabled
 
 
-def make_bundled_models(root: Path) -> Path:
-    """A folder that looks like the app's bundled models (sizes match the catalogue)."""
-    from call_transcriber.core.models import MODELS
+from call_transcriber.core.models import MODELS, ModelFile, ModelSpec
 
-    spec = MODELS["standard"]
-    folder = root / "bundled" / spec.model_name
-    folder.mkdir(parents=True)
+# Same keys, labels and model names as the real catalogue, but tiny files.
+TINY_MODELS = {
+    key: ModelSpec(key, spec.label, spec.model_name, spec.repo, spec.revision,
+                   (ModelFile("config.json", 2), ModelFile("model.bin", 10)), bundled=spec.bundled)
+    for key, spec in MODELS.items()
+}
+
+
+def write_model(folder: Path, spec: ModelSpec) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
     for f in spec.files:
-        with open(folder / f.name, "wb") as handle:
-            handle.truncate(f.size)  # sparse: no real disk use
+        (folder / f.name).write_bytes(b"x" * f.size)
+    return folder
+
+
+def make_bundled_models(root: Path) -> Path:
+    """A folder that looks like the app's bundled models."""
+    write_model(root / "bundled" / TINY_MODELS["standard"].model_name, TINY_MODELS["standard"])
     return root / "bundled"

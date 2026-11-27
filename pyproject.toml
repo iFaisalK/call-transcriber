@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "call-transcriber"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Transcribes call recordings locally with Whisper for compliance."
 requires-python = ">=3.10"
 dependencies = [
@@ -19,6 +19,9 @@ dev = ["pytest>=8", "pyinstaller>=6.10"]
 
 [project.scripts]
 call-transcriber = "call_transcriber.__main__:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "call_transcriber.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

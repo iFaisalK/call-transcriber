@@ -1,0 +1,120 @@
+name: Build installers
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows installer
+            os: windows-latest
+          - name: macOS dmg (Apple Silicon)
+            os: macos-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.lock
+          python -m pip install --no-deps -e .
+
+      - name: Cache the bundled model
+        uses: actions/cache@v4
+        with:
+          path: build/models
+          key: model-small.en-d1d751a5f8271d482d14ca55d9e2deeebbae577f
+
+      - name: Fetch the bundled model (small.en, checksum verified)
+        run: python packaging/fetch_model.py
+
+      - name: Tests
+        run: python -m pytest -q -rs
+
+      - name: Collect licences
+        run: python packaging/collect_licenses.py
+
+      - name: Build the app (PyInstaller)
+        run: pyinstaller packaging/call_transcriber.spec --noconfirm --distpath dist --workpath build/pyinstaller
+
+      - name: Read version
+        id: version
+        run: echo "version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' src/call_transcriber/__init__.py)" >> "$GITHUB_OUTPUT"
+
+      # --- macOS -------------------------------------------------------------------------
+      - name: Make the dmg
+        if: runner.os == 'macOS'
+        run: sh packaging/macos/make_dmg.sh
+
+      - name: Self-test the app inside the dmg
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        run: |
+          MNT=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" dist/*.dmg
+          "$MNT/Call Transcriber.app/Contents/MacOS/Call Transcriber" --self-test
+          hdiutil detach "$MNT"
+
+      # --- Windows -----------------------------------------------------------------------
+      - name: Make the installer (Inno Setup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          & $iscc /Q "/DAppVersion=${{ steps.version.outputs.version }}" packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist\*.exe
+
+      - name: Install silently and self-test the installed app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          $setup = Get-ChildItem dist\CallTranscriber-Setup-*.exe | Select-Object -First 1
+          $install = Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { Write-Error "Installer exit code $($install.ExitCode)"; exit 1 }
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Call Transcriber\CallTranscriber.exe'
+          if (-not (Test-Path $exe)) { Write-Error "Not installed at $exe"; exit 1 }
+          $run = Start-Process $exe -ArgumentList '--self-test' -Wait -PassThru
+          Get-Content (Join-Path $env:LOCALAPPDATA 'Call Transcriber\logs\self-test.txt')
+          exit $run.ExitCode
+
+      # --- both ------------------------------------------------------------------------------
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: call-transcriber-${{ steps.version.outputs.version }}-${{ runner.os }}
+          path: |
+            dist/*.dmg
+            dist/CallTranscriber-Setup-*.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

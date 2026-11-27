@@ -30,7 +30,6 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME
-from ..core.models import MODELS
 from ..core.service import Status
 from .controller import Controller
 
@@ -39,7 +38,7 @@ _STATE_COLOUR = {"stopped": "#8A8F98", "starting": "#D97706", "running": "#16A34
 _HINTS = {
     "fast": "Quickest, least accurate.",
     "standard": "Recommended: a good balance of speed and accuracy.",
-    "best": "Most accurate, about twice as slow as Standard.",
+    "best": "Most accurate, but 2 to 3 times slower than Standard.",
 }
 
 
@@ -172,7 +171,7 @@ class MainWindow(QWidget):
         row = QHBoxLayout()
         self.accuracy_group = QButtonGroup(self)
         self.accuracy_buttons: dict[str, QRadioButton] = {}
-        for key, spec in MODELS.items():
+        for key, spec in self.controller.catalogue.items():
             button = QRadioButton(spec.label)
             self.accuracy_group.addButton(button)
             self.accuracy_buttons[key] = button
@@ -304,7 +303,7 @@ class MainWindow(QWidget):
             label.setStyleSheet("color: palette(placeholder-text); font-style: italic;")
 
     def _update_hint(self, key: str) -> None:
-        spec = MODELS[key]
+        spec = self.controller.catalogue[key]
         hint = _HINTS[key]
         if not self.controller.model_available(key):
             hint += f" Needs internet once to download ({_size(spec.download_size)})."
@@ -378,7 +377,7 @@ class MainWindow(QWidget):
             self._update_hint(key)
             return
         self.accuracy_buttons[current].setChecked(True)  # until the download succeeds
-        spec = MODELS[key]
+        spec = self.controller.catalogue[key]
         answer = QMessageBox.question(
             self, APP_NAME,
             f"The {spec.label} model needs to be downloaded once ({_size(spec.download_size)}).\n\n"
@@ -406,7 +405,7 @@ class MainWindow(QWidget):
         if error:
             QMessageBox.warning(self, APP_NAME, error)
         else:
-            QMessageBox.information(self, APP_NAME, f"The {MODELS[key].label} model is ready and selected.")
+            QMessageBox.information(self, APP_NAME, f"The {self.controller.catalogue[key].label} model is ready and selected.")
 
     def _show_failed(self) -> None:
         FailedDialog(self.controller.failures(), self).exec()

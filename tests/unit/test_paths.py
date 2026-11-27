@@ -102,7 +102,10 @@ def test_nesting_through_a_symlink_is_refused(tmp_path):
     (tmp_path / "rec").mkdir()
     (tmp_path / "rec" / "out").mkdir()
     link = tmp_path / "link-to-out"
-    link.symlink_to(tmp_path / "rec" / "out")
+    try:
+        link.symlink_to(tmp_path / "rec" / "out")
+    except OSError:
+        pytest.skip("this account cannot create symbolic links")
     assert folder_problem(tmp_path / "rec", link) is not None
 
 

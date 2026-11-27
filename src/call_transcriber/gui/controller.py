@@ -40,8 +40,10 @@ class Controller(QObject):
         keep_awake: Callable[[bool], None] | None = None,
         downloader=download_model,
         service_options: dict | None = None,
+        catalogue: dict[str, ModelSpec] = MODELS,
     ):
         super().__init__()
+        self.catalogue = catalogue
         self.app_data = Path(app_data)
         self._settings_file = self.app_data / "settings.json"
         self.settings = Settings.load(self._settings_file)
@@ -136,7 +138,7 @@ class Controller(QObject):
         )
         if problem:
             return problem
-        spec = MODELS[self.settings.accuracy]
+        spec = self.catalogue[self.settings.accuracy]
         model_dir = find_model(spec, self._downloads, self._bundled)
         if model_dir is None:
             return f"The {spec.label} model is not on this computer. Choose {spec.label} again to download it."
@@ -184,7 +186,7 @@ class Controller(QObject):
     # --- accuracy and downloads ---------------------------------------------------------------------
 
     def model_available(self, key: str) -> bool:
-        return find_model(MODELS[key], self._downloads, self._bundled) is not None
+        return find_model(self.catalogue[key], self._downloads, self._bundled) is not None
 
     def set_accuracy(self, key: str) -> bool:
         if not self.model_available(key):
@@ -200,7 +202,7 @@ class Controller(QObject):
     def download(self, key: str) -> None:
         if self.is_downloading:
             return
-        spec = MODELS[key]
+        spec = self.catalogue[key]
         self._cancel_download.clear()
 
         def work():

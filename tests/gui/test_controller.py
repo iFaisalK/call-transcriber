@@ -3,7 +3,7 @@ import pytest
 from call_transcriber.core.settings import Settings
 from call_transcriber.gui.controller import Controller
 from tests.gui.conftest import pump_until
-from tests.gui.fakes import FakeAutostart, FakeTranscriber, make_bundled_models
+from tests.gui.fakes import TINY_MODELS, FakeAutostart, FakeTranscriber, make_bundled_models, write_model
 
 
 @pytest.fixture
@@ -27,6 +27,7 @@ def make_controller(tmp_path, autostart=None, downloader=None, settings=None):
         autostart=autostart or FakeAutostart(),
         keep_awake=lambda busy: None,
         service_options={"settle_seconds": 0, "scan_interval": 0.05, "idle_wait": 0.02},
+        catalogue=TINY_MODELS,
         **kwargs,
     )
     return c
@@ -143,11 +144,7 @@ def test_downloading_a_model_reports_progress_then_switches_to_it(env):
     tmp_path, _, _ = env
 
     def fake_download(spec, dest, progress, should_cancel):
-        folder = dest / spec.model_name
-        folder.mkdir(parents=True)
-        for f in spec.files:
-            with open(folder / f.name, "wb") as handle:
-                handle.truncate(f.size)
+        folder = write_model(dest / spec.model_name, spec)
         progress(spec.download_size // 2, spec.download_size)
         progress(spec.download_size, spec.download_size)
         return folder

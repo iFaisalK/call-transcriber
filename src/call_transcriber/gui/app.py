@@ -5,9 +5,10 @@ from __future__ import annotations
 import getpass
 import logging
 import re
+import signal
 import sys
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
@@ -129,6 +130,20 @@ class _QuitWatcher(QObject):
         return False
 
 
+def install_quit_on_signals(quit_app) -> QTimer:
+    """Quit cleanly on SIGTERM / Ctrl+C (e.g. an admin script) instead of dying mid-file."""
+    def handler(signum, frame):
+        log.info("Received signal %s; quitting", signum)
+        quit_app()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, handler)
+    timer = QTimer()  # lets Python run signal handlers while Qt's event loop is busy
+    timer.timeout.connect(lambda: None)
+    timer.start(500)
+    return timer
+
+
 def run_gui(autostart_launch: bool = False) -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
@@ -154,6 +169,7 @@ def run_gui(autostart_launch: bool = False) -> int:
         app.quit()
 
     app.aboutToQuit.connect(lambda: controller.shutdown(timeout=15))
+    signal_timer = install_quit_on_signals(quit_app)  # noqa: F841 (kept alive by this frame)
 
     if QSystemTrayIcon.isSystemTrayAvailable():
         app.setQuitOnLastWindowClosed(False)
