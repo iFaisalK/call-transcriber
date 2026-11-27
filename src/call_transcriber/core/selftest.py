@@ -23,6 +23,7 @@ from .engine import SubprocessTranscriber
 from .failures import FailureStore
 from .models import MODELS, find_model
 from .service import Service
+from .speedcheck import SPEED_SAMPLE
 from .stats import DailyCounter
 
 SAMPLES = Path(__file__).resolve().parents[1] / "resources" / "selftest"
@@ -114,6 +115,11 @@ def run_self_test(bundled_models_dir: Path, report: Callable[[str], None] = prin
             report(f"ok   corrupt.wav listed as failed: {failures['corrupt.wav']}")
         else:
             report(f"FAIL corrupt.wav not listed as failed (failed list: {failures})")
+            ok = False
+        if SPEED_SAMPLE.is_file() and SPEED_SAMPLE.stat().st_size > 100_000:
+            report(f"ok   speed-check sample present ({SPEED_SAMPLE.stat().st_size // 1000} KB)")
+        else:
+            report(f"FAIL speed-check sample missing: {SPEED_SAMPLE}")
             ok = False
         if list(out.rglob("*.partial")):
             report("FAIL unfinished temp files were left behind")

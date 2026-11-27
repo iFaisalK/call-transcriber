@@ -53,3 +53,24 @@ def test_a_damaged_settings_file_gives_defaults(tmp_path):
     f = tmp_path / "settings.json"
     f.write_text("{{{", encoding="utf-8")
     assert Settings.load(f) == Settings()
+
+
+# --- CPU cores chosen after a speed check --------------------------------------------------------
+
+def test_cores_default_to_the_measured_four_and_no_speed_check_yet(tmp_path):
+    s = Settings.load(tmp_path / "settings.json")
+    assert (s.cpu_threads, s.speed_checked_with, s.seconds_per_five_minutes) == (4, None, None)
+
+
+def test_chosen_cores_and_the_speed_check_result_survive_a_restart(tmp_path):
+    f = tmp_path / "settings.json"
+    Settings(cpu_threads=6, speed_checked_with="best", seconds_per_five_minutes=61.5).save(f)
+    s = Settings.load(f)
+    assert (s.cpu_threads, s.speed_checked_with, s.seconds_per_five_minutes) == (6, "best", 61.5)
+
+
+def test_an_impossible_core_count_falls_back_to_four(tmp_path):
+    f = tmp_path / "settings.json"
+    for bad in (0, -2, 500, "8", 2.5, True):
+        f.write_text(json.dumps({"cpu_threads": bad}), encoding="utf-8")
+        assert Settings.load(f).cpu_threads == 4, bad

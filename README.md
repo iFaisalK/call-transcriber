@@ -123,6 +123,18 @@ accuracy or folders.
 Measured on an Apple M5 MacBook, a 5-minute call takes about 13 seconds (Fast), 38 seconds
 (Standard) or 99 seconds (Best). Older or Windows computers may be several times slower.
 
+### Speed: how many CPU cores to use
+
+Under Accuracy, the window shows how many of the computer's CPU cores the app uses and how
+long a 5-minute call takes. To find the best setting for your computer, stop the app and click
+**Check speed...**, then **Start check**. It transcribes a 1-minute sample call using 2, 4, 6 and
+8 cores (never more than the computer has), which takes about 1 to 3 minutes.
+
+One row is marked **Recommended**: the fewest cores that are within 10% of the fastest. Fewer
+cores keep the computer responsive for other work. Select a row and click **Use this**; it
+applies from the next Start. More cores do not always help: on an Apple M5, 8 cores were no
+faster than 4. If you change Accuracy, check the speed again.
+
 ### What a transcript looks like
 
 One `.txt` file per recording, with the same name, in the same subfolder layout under the
@@ -183,13 +195,16 @@ Your transcripts are never deleted.
 ### How it is built
 
 - Python 3.12, [faster-whisper](https://github.com/SYSTRAN/faster-whisper) 1.2.1 on CPU
-  (`compute_type="int8"`, `cpu_threads=4`, `language="en"`, `beam_size=5`, `vad_filter=True`).
+  (`compute_type="int8"`, `cpu_threads=4` unless changed by Check speed, `language="en"`, `beam_size=5`, `vad_filter=True`).
   The engine runs in a child process, loaded once per Start; Stop and Quit end that process, so
   they take effect at once even in the middle of a long call, and a crash inside the audio
   decoder only fails that one file.
 - `src/call_transcriber/core/`: plain Python, no Qt (a test enforces this): scanning,
   readiness check, skip-if-done, transcript writing, the Failed list, model downloads,
   keep-awake, start at login, the self-test, and the worker thread (`service.py`).
+- `src/call_transcriber/core/speedcheck.py`: "Check speed" times a bundled 60-second call
+  (`resources/speedcheck/call-60s.flac`) at 2, 4, 6 and 8 threads and recommends the fewest
+  within 10% of the fastest. The chosen value is saved per user (`cpu_threads`, default 4).
 - `src/call_transcriber/gui/`: a thin PySide6 layer (window, tray / menu bar, single instance).
 - `packaging/`: PyInstaller spec, Inno Setup script, dmg script, model fetch, licence collection.
 - `.github/workflows/build.yml`: builds both installers, self-tests them, uploads them.

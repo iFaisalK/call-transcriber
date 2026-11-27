@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Callable
@@ -17,20 +18,29 @@ from ..core.paths import folder_problem
 from ..core.power import make_keep_awake
 from ..core.service import Service, Status
 from ..core.settings import Settings
+from ..core.speedcheck import (SpeedCheckCancelled, SpeedResult, candidate_threads, format_duration, recommend,
+                               run_speed_check)
 from ..core.stats import DailyCounter
 
 log = logging.getLogger(__name__)
 
 
-def _real_transcriber_factory(model_dir: Path, spec: ModelSpec) -> Callable[[], SubprocessTranscriber]:
+def _real_transcriber_factory(model_dir: Path, spec: ModelSpec, cpu_threads: int) -> Callable[[], SubprocessTranscriber]:
     """The engine runs in a child process, loaded once per Start, so Stop is immediate."""
-    return lambda: SubprocessTranscriber(model_dir, spec.model_name)
+    return lambda: SubprocessTranscriber(model_dir, spec.model_name, cpu_threads=cpu_threads)
+
+
+def _real_speed_checker(model_dir, model_name, counts, progress, should_cancel):
+    return run_speed_check(model_dir, model_name, counts, progress=progress, should_cancel=should_cancel)
+
 
 
 class Controller(QObject):
     statusChanged = Signal(object)  # Status; emitted from the worker thread
     downloadProgress = Signal(object, object)  # bytes done, bytes total
     downloadFinished = Signal(str, str)  # model key, error message ("" on success)
+    speedProgress = Signal(int, int, int)  # step, steps, cores being tested
+    speedFinished = Signal(object, object, str)  # results, recommended cores, error ("" on success)
 
     def __init__(
         self,
@@ -42,6 +52,8 @@ class Controller(QObject):
         downloader=download_model,
         service_options: dict | None = None,
         catalogue: dict[str, ModelSpec] = MODELS,
+        speed_checker=_real_speed_checker,
+        cpu_count: int | None = None,
     ):
         super().__init__()
         self.catalogue = catalogue
@@ -60,6 +72,10 @@ class Controller(QObject):
         self._service: Service | None = None
         self._download_thread: threading.Thread | None = None
         self._cancel_download = threading.Event()
+        self._speed_checker = speed_checker
+        self._speed_thread: threading.Thread | None = None
+        self._cancel_speed = threading.Event()
+        self.cpu_count = cpu_count or os.cpu_count() or 4
         if self.settings.autostart:
             self._refresh_autostart()
 
@@ -153,14 +169,15 @@ class Controller(QObject):
         self._service = Service(
             Path(self.settings.recordings_dir),
             Path(self.settings.transcripts_dir),
-            self._transcriber_factory(model_dir, spec),
+            self._transcriber_factory(model_dir, spec, self.settings.cpu_threads),
             self.failure_store,
             self.counter,
             keep_awake=self._keep_awake,
             on_status=self.statusChanged.emit,
             **self._service_options,
         )
-        log.info("Start (accuracy %s, model %s)", spec.label, spec.model_name)
+        log.info("Start (accuracy %s, model %s, %d CPU cores)", spec.label, spec.model_name,
+                 self.settings.cpu_threads)
         self._service.start()
         self.settings.was_running = True
         self._save()
@@ -177,6 +194,7 @@ class Controller(QObject):
     def shutdown(self, timeout: float = 15) -> None:
         """Quit: stop without forgetting that it was running, so the next launch resumes."""
         self._cancel_download.set()
+        self._cancel_speed.set()
         if self._service is not None:
             self._service.stop(timeout=timeout)
 
@@ -238,3 +256,63 @@ class Controller(QObject):
 
     def cancel_download(self) -> None:
         self._cancel_download.set()
+
+    # --- CPU cores and the speed check ----------------------------------------------------------------
+
+    @property
+    def is_checking_speed(self) -> bool:
+        return self._speed_thread is not None and self._speed_thread.is_alive()
+
+    def check_speed(self) -> str | None:
+        """Time this computer at a few core counts in the background. Returns a message if it cannot."""
+        if self.status().state != "stopped":
+            return "Stop the transcriber before checking the speed."
+        if self.is_downloading or self.is_checking_speed:
+            return "Please wait for the current download or check to finish."
+        spec = self.catalogue[self.settings.accuracy]
+        model_dir = find_model(spec, self._downloads, self._bundled)
+        if model_dir is None:
+            return f"The {spec.label} model is not on this computer yet."
+        counts = candidate_threads(self.cpu_count)
+        self._cancel_speed.clear()
+
+        def work():
+            log.info("Speed check with %s at %s cores", spec.label, counts)
+            try:
+                results = self._speed_checker(model_dir, spec.model_name, counts,
+                                              progress=lambda i, n, t: self.speedProgress.emit(i, n, t),
+                                              should_cancel=self._cancel_speed.is_set)
+            except SpeedCheckCancelled:
+                self.speedFinished.emit([], None, "The speed check was cancelled.")
+                return
+            except Exception as exc:
+                log.exception("Speed check failed")
+                self.speedFinished.emit([], None, f"The speed check failed: {exc}")
+                return
+            for r in results:
+                log.info("Speed check: %d cores, 5-minute call in %.1f s", r.threads, r.seconds_per_five_minutes)
+            self.speedFinished.emit(results, recommend(results), "")
+
+        self._speed_thread = threading.Thread(target=work, name="speed-check", daemon=True)
+        self._speed_thread.start()
+        return None
+
+    def cancel_speed_check(self) -> None:
+        self._cancel_speed.set()
+
+    def use_speed_result(self, result: SpeedResult) -> None:
+        self.settings.cpu_threads = result.threads
+        self.settings.speed_checked_with = self.settings.accuracy
+        self.settings.seconds_per_five_minutes = round(result.seconds_per_five_minutes, 1)
+        self._save()
+        log.info("CPU cores set to %d", result.threads)
+
+    def speed_summary(self) -> str:
+        s = self.settings
+        using = f"Using {s.cpu_threads} of {self.cpu_count} CPU cores"
+        if s.speed_checked_with is None or s.seconds_per_five_minutes is None:
+            return f"{using}. Click Check speed to find the best setting for this computer."
+        if s.speed_checked_with != s.accuracy:
+            checked = self.catalogue[s.speed_checked_with].label
+            return f"{using} (speed was checked with {checked}; check again for {self.catalogue[s.accuracy].label})."
+        return f"{using}: a 5-minute call takes about {format_duration(s.seconds_per_five_minutes)}."

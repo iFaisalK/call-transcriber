@@ -85,3 +85,13 @@ def test_close_when_idle_lets_the_engine_exit_by_itself(tmp_path):
     proc = t._proc
     t.close()
     assert proc.exitcode == 0  # ended normally, not killed (a kill leaves a negative code)
+
+
+def test_the_chosen_number_of_cores_reaches_the_engine(tmp_path):
+    f = tmp_path / "threads.wav"
+    f.write_bytes(b"x")
+    t = SubprocessTranscriber(tmp_path, "fake.en", child=fake_child, cpu_threads=6)
+    try:
+        assert t.transcribe(f, never).segments[0].text == "6 threads"
+    finally:
+        t.close()

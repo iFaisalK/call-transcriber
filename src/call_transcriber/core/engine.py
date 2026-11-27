@@ -136,14 +136,14 @@ def serve_requests(conn, transcriber) -> None:
         conn.send(reply)
 
 
-def whisper_child(conn, model_dir, model_name, offline) -> None:
+def whisper_child(conn, model_dir, model_name, offline, cpu_threads=CPU_THREADS) -> None:
     """Child process entry point: load the model once, then serve requests."""
     if offline:
         from .selftest import offline_guard
 
         offline_guard().__enter__()  # for the rest of this process's life
     try:
-        transcriber = Transcriber(load_whisper_model(Path(model_dir)), model_name)
+        transcriber = Transcriber(load_whisper_model(Path(model_dir), cpu_threads), model_name)
     except Exception as exc:
         conn.send(("error", str(exc)))
         return
@@ -158,11 +158,13 @@ _OS_ERRORS = {cls.__name__: cls for cls in (PermissionError, IsADirectoryError, 
 class SubprocessTranscriber:
     """Same interface as Transcriber, but the engine runs in a child process that Stop can end."""
 
-    def __init__(self, model_dir: Path, model_name: str, child=whisper_child, offline: bool = False):
+    def __init__(self, model_dir: Path, model_name: str, child=whisper_child, offline: bool = False,
+                 cpu_threads: int = CPU_THREADS):
         self.model_name = model_name
         self._model_dir = str(model_dir)
         self._child = child
         self._offline = offline
+        self.cpu_threads = cpu_threads
         self._proc = None
         self._conn = None
         self._start_child()
@@ -173,7 +175,8 @@ class SubprocessTranscriber:
         context = multiprocessing.get_context("spawn")
         parent_end, child_end = context.Pipe()
         proc = context.Process(target=self._child, name="transcription-engine", daemon=True,
-                               args=(child_end, self._model_dir, self.model_name, self._offline))
+                               args=(child_end, self._model_dir, self.model_name, self._offline,
+                                     self.cpu_threads))
         proc.start()
         child_end.close()
         self._proc, self._conn = proc, parent_end

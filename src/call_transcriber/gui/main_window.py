@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 
 from .. import APP_NAME
 from ..core.service import Status
+from ..core.speedcheck import format_duration
 from .controller import Controller
 
 _STATE_TEXT = {"stopped": "Stopped", "starting": "Starting…", "running": "Running", "stopping": "Stopping…"}
@@ -40,6 +41,7 @@ _HINTS = {
     "standard": "Recommended: a good balance of speed and accuracy.",
     "best": "Most accurate, but 2 to 3 times slower than Standard.",
 }
+
 
 
 def _size(n: int) -> str:
@@ -111,6 +113,123 @@ class FailedDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+
+class SpeedCheckDialog(QDialog):
+    """Measures this computer at a few core counts; staff choose one (the recommended one is selected)."""
+
+    def __init__(self, controller: Controller, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self._results = []
+        self.setWindowTitle("Check speed")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        label = controller.catalogue[controller.settings.accuracy].label
+        intro = QLabel(
+            "This measures how fast this computer transcribes with different numbers of CPU cores, "
+            f"using a 1-minute sample call and the {label} accuracy. It takes about 1 to 3 minutes.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        note = QLabel("Fewer cores leave the computer more responsive for other work, so the recommendation "
+                      "is the fewest cores that are within 10% of the fastest.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: palette(placeholder-text);")
+        layout.addWidget(note)
+
+        self.progress_label = QLabel()
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
+        layout.addWidget(self.progress_label)
+        layout.addWidget(self.progress_bar)
+        self.progress_bar.hide()
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["CPU cores", "5-minute call takes", "Speed", ""])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.itemSelectionChanged.connect(lambda: self.use_button.setEnabled(self.selected_result() is not None))
+        self.table.hide()
+        layout.addWidget(self.table)
+
+        buttons = QHBoxLayout()
+        self.start_button = QPushButton("Start check")
+        self.start_button.setDefault(True)
+        self.start_button.clicked.connect(self._start)
+        self.cancel_button = QPushButton("Cancel check")
+        self.cancel_button.clicked.connect(self.controller.cancel_speed_check)
+        self.cancel_button.hide()
+        self.use_button = QPushButton("Use this")
+        self.use_button.setEnabled(False)
+        self.use_button.clicked.connect(self._use)
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        buttons.addWidget(self.start_button)
+        buttons.addWidget(self.cancel_button)
+        buttons.addStretch(1)
+        buttons.addWidget(self.use_button)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+        controller.speedProgress.connect(self._progress, Qt.ConnectionType.QueuedConnection)
+        controller.speedFinished.connect(self._finished, Qt.ConnectionType.QueuedConnection)
+
+    def _start(self) -> None:
+        problem = self.controller.check_speed()
+        if problem:
+            self.progress_label.setText(problem)
+            return
+        self.table.hide()
+        self.use_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.cancel_button.show()
+        self.progress_label.setText("Starting…")
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.show()
+
+    def _progress(self, step: int, steps: int, threads: int) -> None:
+        self.progress_bar.setRange(0, steps)
+        self.progress_bar.setValue(step - 1)
+        self.progress_label.setText(f"Testing {threads} cores ({step} of {steps})…")
+
+    def _finished(self, results, best, error: str) -> None:
+        self.progress_bar.hide()
+        self.cancel_button.hide()
+        self.start_button.setEnabled(True)
+        if error:
+            self.progress_label.setText(error)
+            return
+        self.progress_label.setText("Choose how many cores to use, then click Use this.")
+        self._results = list(results)
+        self.table.setRowCount(len(self._results))
+        for row, r in enumerate(self._results):
+            cells = (str(r.threads), format_duration(r.seconds_per_five_minutes), f"{r.times_real_time:.1f}x",
+                     "Recommended" if r.threads == best else "")
+            for col, text in enumerate(cells):
+                self.table.setItem(row, col, QTableWidgetItem(text))
+            if r.threads == best:
+                self.table.selectRow(row)
+        rows_height = sum(self.table.rowHeight(r) for r in range(self.table.rowCount()))
+        self.table.setFixedHeight(self.table.horizontalHeader().height() + rows_height + 4)
+        self.table.show()
+        self.adjustSize()
+
+    def selected_result(self):
+        rows = self.table.selectionModel().selectedRows()
+        return self._results[rows[0].row()] if rows else None
+
+    def _use(self) -> None:
+        result = self.selected_result()
+        if result is not None:
+            self.controller.use_speed_result(result)
+            self.accept()
+
+    def reject(self) -> None:
+        self.controller.cancel_speed_check()
+        super().reject()
 
 
 class MainWindow(QWidget):
@@ -199,6 +318,17 @@ class MainWindow(QWidget):
         download.addWidget(self.download_cancel)
         self.download_box.hide()
         outer.addWidget(self.download_box)
+
+        speed = QHBoxLayout()
+        self.speed_label = QLabel()
+        self.speed_label.setWordWrap(True)
+        self.speed_label.setStyleSheet("color: palette(placeholder-text);")
+        self.check_speed_button = QPushButton("Check speed…")
+        self.check_speed_button.clicked.connect(self._check_speed)
+        speed.addWidget(self.speed_label, 1)
+        speed.addWidget(self.check_speed_button)
+        outer.addSpacing(4)
+        outer.addLayout(speed)
         outer.addSpacing(16)
 
         # Start / Stop
@@ -289,6 +419,7 @@ class MainWindow(QWidget):
         self._show_path(self.transcripts_path, s.transcripts_dir)
         self.accuracy_buttons[s.accuracy].setChecked(True)
         self._update_hint(s.accuracy)
+        self.refresh_speed()
         self.autostart_check.blockSignals(True)
         self.autostart_check.setChecked(s.autostart)
         self.autostart_check.blockSignals(False)
@@ -327,7 +458,8 @@ class MainWindow(QWidget):
         self.start_button.setText("Start" if stopped else "Stop")
         self.start_button.setEnabled(status.state != "stopping" and not self.controller.is_downloading)
         editable = stopped and not self.controller.is_downloading
-        for w in (self.change_recordings, self.change_transcripts, *self.accuracy_buttons.values()):
+        for w in (self.change_recordings, self.change_transcripts, self.check_speed_button,
+                  *self.accuracy_buttons.values()):
             w.setEnabled(editable)
         self.locked_hint.setVisible(not stopped)
 
@@ -375,6 +507,7 @@ class MainWindow(QWidget):
             return
         if self.controller.set_accuracy(key):
             self._update_hint(key)
+            self.refresh_speed()
             return
         self.accuracy_buttons[current].setChecked(True)  # until the download succeeds
         spec = self.controller.catalogue[key]
@@ -406,6 +539,13 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, APP_NAME, error)
         else:
             QMessageBox.information(self, APP_NAME, f"The {self.controller.catalogue[key].label} model is ready and selected.")
+
+    def refresh_speed(self) -> None:
+        self.speed_label.setText(self.controller.speed_summary())
+
+    def _check_speed(self) -> None:
+        SpeedCheckDialog(self.controller, self).exec()
+        self.refresh_speed()
 
     def _show_failed(self) -> None:
         FailedDialog(self.controller.failures(), self).exec()

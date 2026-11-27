@@ -1,7 +1,8 @@
 import pytest
 
 from call_transcriber.core.service import Status
-from call_transcriber.gui.main_window import FailedDialog, MainWindow
+from call_transcriber.core.speedcheck import SpeedResult
+from call_transcriber.gui.main_window import FailedDialog, MainWindow, SpeedCheckDialog
 from tests.gui.conftest import pump_until
 from tests.gui.test_controller import make_controller
 
@@ -81,3 +82,31 @@ def test_failed_list_shows_name_and_reason(window, qapp):
     assert dialog.table.rowCount() == 1
     assert dialog.table.item(0, 0).text() == "sub/bad.wav"
     assert dialog.table.item(0, 1).text() == "Not a valid audio file"
+
+
+def test_speed_line_is_shown_and_locked_while_running(window):
+    w, c, *_ = window
+    assert w.speed_label.text() == c.speed_summary()
+    w.show_status(Status("running", None, 0, 0, 0, None))
+    assert not w.check_speed_button.isEnabled()
+    w.show_status(Status("stopped", None, 0, 0, 0, None))
+    assert w.check_speed_button.isEnabled()
+
+
+def test_speed_check_dialog_preselects_the_recommendation_and_applies_the_choice(tmp_path, qapp):
+    from tests.gui.test_controller import M5_LIKE, make_controller
+
+    c = make_controller(tmp_path, speed_checker=lambda d, n, counts, progress, should_cancel: M5_LIKE)
+    w = MainWindow(c)
+    dialog = SpeedCheckDialog(c, w)
+    dialog.start_button.click()
+    assert pump_until(lambda: dialog.table.rowCount() == 4)
+    rows = [[dialog.table.item(r, col).text() for col in range(4)] for r in range(4)]
+    assert rows[1] == ["4", "38 s", "8.0x", "Recommended"]
+    assert dialog.selected_result() == SpeedResult(4, 7.5, 60.0)
+    dialog.table.selectRow(3)
+    dialog.use_button.click()
+    assert c.settings.cpu_threads == 8
+    w.refresh_speed()
+    assert w.speed_label.text().startswith("Using 8 of 10 CPU cores")
+    w.deleteLater()

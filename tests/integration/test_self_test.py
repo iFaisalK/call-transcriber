@@ -15,7 +15,8 @@ def test_self_test_passes_with_the_bundled_model():
     assert run_self_test(MODELS_DIR, report=lines.append) == 0, "\n".join(lines)
     text = "\n".join(lines)
     assert "PASS" in text
-    for name in ["sample.wav", "sample.m4a", "sample.mp3", "sample.ogg", "sample.flac", "corrupt.wav"]:
+    for name in ["sample.wav", "sample.m4a", "sample.mp3", "sample.ogg", "sample.flac", "corrupt.wav",
+                 "speed-check sample"]:
         assert name in text
 
 
