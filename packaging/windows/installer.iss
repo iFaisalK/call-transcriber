@@ -1,6 +1,6 @@
 ; Inno Setup script for the Windows installer.
 ; Build on Windows from the repository root, after PyInstaller has produced dist\CallTranscriber:
-;   iscc /DAppVersion=1.0.0 packaging\windows\installer.iss
+;   iscc /DAppVersion=1.1.0 packaging\windows\installer.iss
 ; Installs per user into %LOCALAPPDATA%\Programs\Call Transcriber: no administrator rights needed.
 
 #ifndef AppVersion

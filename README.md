@@ -19,8 +19,8 @@ Your IT contact will give you one of these files (for example on a shared drive)
 
 | Computer | File |
 |---|---|
-| Windows | `CallTranscriber-Setup-1.0.0-Windows-x64.exe` |
-| Mac | `CallTranscriber-1.0.0-macOS-AppleSilicon.dmg` |
+| Windows | `CallTranscriber-Setup-1.1.0-Windows-x64.exe` |
+| Mac | `CallTranscriber-1.1.0-macOS-AppleSilicon.dmg` |
 
 Copy it to your Downloads folder.
 
