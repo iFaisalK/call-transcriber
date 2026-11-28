@@ -82,13 +82,22 @@ def test_an_impossible_core_count_falls_back_to_all_cores(tmp_path):
         assert Settings.load(f).cpu_threads is None, bad
 
 
-def test_a_speed_result_from_version_1_1_is_not_used(tmp_path):
-    # It timed one recording at a time; speeds now mean several at once, so check again.
+def test_cores_and_speed_result_from_version_1_1_are_not_used(tmp_path):
+    # 1.1 ran one recording at a time: its cores were for that one recording (the default 4,
+    # or what Check speed found best for one), and every 1.1 settings file has them saved.
+    # Cores now mean cores in all, so an upgrade starts at all of them, the fastest.
     f = tmp_path / "settings.json"
     f.write_text(json.dumps({"cpu_threads": 4, "speed_checked_with": "standard",
                              "seconds_per_five_minutes": 37.5}), encoding="utf-8")
     s = Settings.load(f)
-    assert (s.cpu_threads, s.speed_results) == (4, {})
+    assert (s.cpu_threads, s.speed_results) == (None, {})
+
+
+def test_a_1_1_file_that_never_ran_a_speed_check_also_starts_at_all_cores(tmp_path):
+    f = tmp_path / "settings.json"
+    f.write_text(json.dumps({"accuracy": "standard", "cpu_threads": 4, "speed_checked_with": None,
+                             "seconds_per_five_minutes": None}), encoding="utf-8")
+    assert Settings.load(f).cpu_threads is None
 
 
 def test_damaged_speed_results_are_ignored(tmp_path):

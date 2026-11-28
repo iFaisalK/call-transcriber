@@ -19,8 +19,8 @@ Your IT contact will give you one of these files (for example on a shared drive)
 
 | Computer | File |
 |---|---|
-| Windows | `CallTranscriber-Setup-1.1.0-Windows-x64.exe` |
-| Mac | `CallTranscriber-1.1.0-macOS-AppleSilicon.dmg` |
+| Windows | `CallTranscriber-Setup-1.2.0-Windows-x64.exe` |
+| Mac | `CallTranscriber-1.2.0-macOS-AppleSilicon.dmg` |
 
 Copy it to your Downloads folder.
 
@@ -218,7 +218,8 @@ Your transcripts are never deleted.
 ### How it is built
 
 - Python 3.12, [faster-whisper](https://github.com/SYSTRAN/faster-whisper) 1.2.1 on CPU
-  (`compute_type="int8"`, `cpu_threads=4` unless changed by Check speed, `language="en"`, `beam_size=5`, `vad_filter=True`).
+  (`compute_type="int8"`, `language="en"`, `beam_size=5`, `vad_filter=True`; each engine's
+  `cpu_threads` comes from the split described below).
   The engine runs in a child process, loaded once per Start; Stop and Quit end that process, so
   they take effect at once even in the middle of a long call, and a crash inside the audio
   decoder only fails that one file.

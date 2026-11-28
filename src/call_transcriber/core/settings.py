@@ -56,7 +56,7 @@ class Settings:
             if isinstance(raw.get(name), bool):
                 setattr(s, name, raw[name])
         threads = raw.get("cpu_threads")
-        if _valid_threads(threads):
+        if _valid_threads(threads) and not _from_version_1_1(raw):
             s.cpu_threads = threads
         if raw.get("speed_checked_with") in MODELS:
             s.speed_checked_with = raw["speed_checked_with"]
@@ -72,6 +72,15 @@ class Settings:
         data = asdict(self)
         data["speed_results"] = {str(k): v for k, v in sorted(self.speed_results.items())}
         save_json(path, data)
+
+
+def _from_version_1_1(raw: dict) -> bool:
+    """1.1 saved `seconds_per_five_minutes` in every settings file; later versions never do.
+
+    Its `cpu_threads` meant cores for the one recording at a time (the default 4, or the best
+    for one recording), not cores in all, so it is not carried over.
+    """
+    return "seconds_per_five_minutes" in raw
 
 
 def _valid_threads(value) -> bool:
