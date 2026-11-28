@@ -206,3 +206,20 @@ def test_folders_that_cannot_be_listed_are_reported(folders):
         assert problems == [rec / "sub"]
     finally:
         (rec / "sub").chmod(0o700)
+
+
+def test_a_recording_named_like_the_combined_file_gets_its_own_transcript_name(folders):
+    rec, out = folders
+    make_file(rec / "All Transcripts.wav")
+    (out / "All transcripts.txt").write_text("All transcripts...\n", encoding="utf-8")
+    (r,) = scan_recordings(rec)
+    status = transcript_status(rec, out, r)
+    assert not status.done
+    assert status.target == out / "All Transcripts.wav.txt"
+
+
+def test_the_combined_name_is_only_reserved_at_the_top_of_the_transcripts_folder(folders):
+    rec, out = folders
+    make_file(rec / "team" / "All transcripts.wav")
+    (r,) = scan_recordings(rec)
+    assert transcript_status(rec, out, r).target == out / "team" / "All transcripts.txt"

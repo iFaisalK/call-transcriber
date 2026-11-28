@@ -10,6 +10,7 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import APP_NAME
+from ..core.eta import format_time_left
 from ..core.service import Status
 from ..core.speedcheck import format_duration
 from .controller import Controller
@@ -37,11 +39,27 @@ from .controller import Controller
 _STATE_TEXT = {"stopped": "Stopped", "starting": "Starting…", "running": "Running", "stopping": "Stopping…"}
 _STATE_COLOUR = {"stopped": "#8A8F98", "starting": "#D97706", "running": "#16A34A", "stopping": "#D97706"}
 _HINTS = {
-    "fast": "Quickest, least accurate.",
-    "standard": "Recommended: a good balance of speed and accuracy.",
+    "fast": "The quickest. Choose Standard if transcripts miss too many words.",
+    "standard": "More accurate, about 3 times slower than Fast.",
     "best": "Most accurate, but 2 to 3 times slower than Standard.",
 }
 
+
+def now_text(status: Status) -> str:
+    """'a.mp3 and 3 more' when several recordings are being transcribed at once."""
+    if not status.current:
+        return "Nothing"
+    return f"{status.current} and {status.others} more" if status.others else status.current
+
+
+def waiting_text(status: Status) -> str:
+    """'23,970 (about 26 hours left)' while running; just the count otherwise."""
+    count = f"{status.waiting:,}"
+    if status.state != "running" or status.waiting == 0:
+        return count
+    if status.seconds_left is None:
+        return f"{count} (working out the time left)"
+    return f"{count} ({format_time_left(status.seconds_left)} left)"
 
 
 def _size(n: int) -> str:
@@ -126,13 +144,16 @@ class SpeedCheckDialog(QDialog):
         self.setMinimumWidth(520)
         layout = QVBoxLayout(self)
         label = controller.catalogue[controller.settings.accuracy].label
-        intro = QLabel(
-            "This measures how fast this computer transcribes with different numbers of CPU cores, "
-            f"using a 1-minute sample call and the {label} accuracy. It takes about 1 to 3 minutes.")
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
-        note = QLabel("Fewer cores leave the computer more responsive for other work, so the recommendation "
-                      "is the fewest cores that are within 10% of the fastest.")
+        text = ("This measures how fast this computer transcribes with different numbers of CPU cores, "
+                f"using a 1-minute sample call and the {label} accuracy. It takes a few minutes.")
+        if controller.is_running:
+            text += (" Transcribing pauses during the check and carries on by itself afterwards"
+                     " (the recording in progress is started again).")
+        self.intro = QLabel(text)
+        self.intro.setWordWrap(True)
+        layout.addWidget(self.intro)
+        note = QLabel("Each number of cores is timed the way the app works: split into several recordings "
+                      "at once. The fastest is marked and selected.")
         note.setWordWrap(True)
         note.setStyleSheet("color: palette(placeholder-text);")
         layout.addWidget(note)
@@ -144,8 +165,8 @@ class SpeedCheckDialog(QDialog):
         layout.addWidget(self.progress_bar)
         self.progress_bar.hide()
 
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["CPU cores", "5-minute call takes", "Speed", ""])
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["CPU cores", "Recordings at once", "5-minute call takes", "Speed", ""])
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -206,8 +227,9 @@ class SpeedCheckDialog(QDialog):
         self._results = list(results)
         self.table.setRowCount(len(self._results))
         for row, r in enumerate(self._results):
-            cells = (str(r.threads), format_duration(r.seconds_per_five_minutes), f"{r.times_real_time:.1f}x",
-                     "Recommended" if r.threads == best else "")
+            cells = (str(r.threads), str(self.controller.split(r.threads)[0]),
+                     format_duration(r.seconds_per_five_minutes), f"{r.times_real_time:.1f}x",
+                     "Fastest" if r.threads == best else "")
             for col, text in enumerate(cells):
                 self.table.setItem(row, col, QTableWidgetItem(text))
             if r.threads == best:
@@ -224,7 +246,7 @@ class SpeedCheckDialog(QDialog):
     def _use(self) -> None:
         result = self.selected_result()
         if result is not None:
-            self.controller.use_speed_result(result)
+            self.controller.use_speed_result(result, self._results)
             self.accept()
 
     def reject(self) -> None:
@@ -320,15 +342,27 @@ class MainWindow(QWidget):
         outer.addWidget(self.download_box)
 
         speed = QHBoxLayout()
+        speed.addWidget(QLabel("CPU cores"))
+        self.cores_box = QComboBox()
+        for n in self.controller.core_choices():
+            self.cores_box.addItem(str(n), n)
+        self.cores_box.setToolTip("Can be changed at any time. While running, it applies from the next recording.")
+        self.cores_box.currentIndexChanged.connect(self._cores_changed)
+        speed.addWidget(self.cores_box)
+        cores_of = QLabel(f"of {self.controller.cpu_count}")
+        cores_of.setStyleSheet("color: palette(placeholder-text);")
+        speed.addWidget(cores_of)
+        speed.addStretch(1)
+        self.check_speed_button = QPushButton("Check speed…")
+        self.check_speed_button.clicked.connect(self._check_speed)
+        speed.addWidget(self.check_speed_button)
+        outer.addSpacing(8)
+        outer.addWidget(_section("Speed"))
+        outer.addLayout(speed)
         self.speed_label = QLabel()
         self.speed_label.setWordWrap(True)
         self.speed_label.setStyleSheet("color: palette(placeholder-text);")
-        self.check_speed_button = QPushButton("Check speed…")
-        self.check_speed_button.clicked.connect(self._check_speed)
-        speed.addWidget(self.speed_label, 1)
-        speed.addWidget(self.check_speed_button)
-        outer.addSpacing(4)
-        outer.addLayout(speed)
+        outer.addWidget(self.speed_label)
         outer.addSpacing(16)
 
         # Start / Stop
@@ -444,8 +478,8 @@ class MainWindow(QWidget):
         self._state = status.state
         self.status_label.setText(_STATE_TEXT[status.state])
         self.status_dot.setStyleSheet(f"color: {_STATE_COLOUR[status.state]};")
-        self.now_value.setText(status.current or "Nothing")
-        self.waiting_value.setText(str(status.waiting))
+        self.now_value.setText(now_text(status))
+        self.waiting_value.setText(waiting_text(status))
         self.done_value.setText(str(status.done_today))
         self.failed_value.setText(str(status.failed))
         self.show_failed_button.setEnabled(status.failed > 0)
@@ -458,9 +492,9 @@ class MainWindow(QWidget):
         self.start_button.setText("Start" if stopped else "Stop")
         self.start_button.setEnabled(status.state != "stopping" and not self.controller.is_downloading)
         editable = stopped and not self.controller.is_downloading
-        for w in (self.change_recordings, self.change_transcripts, self.check_speed_button,
-                  *self.accuracy_buttons.values()):
+        for w in (self.change_recordings, self.change_transcripts, *self.accuracy_buttons.values()):
             w.setEnabled(editable)
+        self.check_speed_button.setEnabled(not self.controller.is_downloading)
         self.locked_hint.setVisible(not stopped)
 
     # --- actions -----------------------------------------------------------------------------------
@@ -541,7 +575,16 @@ class MainWindow(QWidget):
             QMessageBox.information(self, APP_NAME, f"The {self.controller.catalogue[key].label} model is ready and selected.")
 
     def refresh_speed(self) -> None:
+        self.cores_box.blockSignals(True)
+        self.cores_box.setCurrentIndex(self.cores_box.findData(self.controller.cores))
+        self.cores_box.blockSignals(False)
         self.speed_label.setText(self.controller.speed_summary())
+
+    def _cores_changed(self, index: int) -> None:
+        problem = self.controller.set_cpu_threads(self.cores_box.itemData(index))
+        if problem:
+            QMessageBox.warning(self, APP_NAME, problem)
+        self.refresh_speed()
 
     def _check_speed(self) -> None:
         SpeedCheckDialog(self.controller, self).exec()

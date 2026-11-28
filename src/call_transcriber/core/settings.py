@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Mapping
 
-from .engine import CPU_THREADS
 from .jsonfile import load_json, save_json
 from .models import DEFAULT_MODEL, MODELS
 
@@ -38,9 +37,9 @@ class Settings:
     accuracy: str = DEFAULT_MODEL
     autostart: bool = False
     was_running: bool = False  # running when the app last quit: resume on next launch
-    cpu_threads: int = CPU_THREADS  # chosen by staff after "Check speed"
-    speed_checked_with: str | None = None  # accuracy the chosen speed was measured with
-    seconds_per_five_minutes: float | None = None  # measured time for a 5-minute call
+    cpu_threads: int | None = None  # CPU cores in all, chosen by staff at any time; None: all of them
+    speed_checked_with: str | None = None  # accuracy the last speed check was run with
+    speed_results: dict[int, float] = field(default_factory=dict)  # cores -> seconds for a 5-minute call
 
     @classmethod
     def load(cls, path: Path) -> "Settings":
@@ -57,14 +56,27 @@ class Settings:
             if isinstance(raw.get(name), bool):
                 setattr(s, name, raw[name])
         threads = raw.get("cpu_threads")
-        if type(threads) is int and 1 <= threads <= 64:
+        if _valid_threads(threads):
             s.cpu_threads = threads
         if raw.get("speed_checked_with") in MODELS:
             s.speed_checked_with = raw["speed_checked_with"]
-        seconds = raw.get("seconds_per_five_minutes")
-        if type(seconds) in (int, float) and seconds > 0:
-            s.seconds_per_five_minutes = float(seconds)
+        results = raw.get("speed_results")
+        if isinstance(results, dict):
+            for cores, seconds in results.items():
+                cores = int(cores) if isinstance(cores, str) and cores.isdigit() else None
+                if _valid_threads(cores) and _valid_seconds(seconds):
+                    s.speed_results[cores] = float(seconds)
         return s
 
     def save(self, path: Path) -> None:
-        save_json(path, asdict(self))
+        data = asdict(self)
+        data["speed_results"] = {str(k): v for k, v in sorted(self.speed_results.items())}
+        save_json(path, data)
+
+
+def _valid_threads(value) -> bool:
+    return type(value) is int and 1 <= value <= 64
+
+
+def _valid_seconds(value) -> bool:
+    return type(value) in (int, float) and value > 0

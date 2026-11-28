@@ -79,7 +79,7 @@ The window shows:
 | Item | Meaning |
 |---|---|
 | **Now** | The recording being transcribed. |
-| **Waiting** | Recordings still to do. |
+| **Waiting** | Recordings still to do and, while running, roughly how long they will take (for example *23,970 (about 26 hours left)*). The estimate appears after the first few recordings and improves as it goes. |
 | **Done today** | Transcripts written today. |
 | **Failed** | Recordings that could not be transcribed. Click **Show** to see each file and the reason. |
 
@@ -112,28 +112,38 @@ inactivity. Closing a laptop lid or choosing Sleep still puts it to sleep.
 
 | Setting | Speed | Notes |
 |---|---|---|
-| **Fast** | Quickest | Least accurate. Downloads 145 MB once. |
-| **Standard** (default) | Balanced | Included in the installer. Recommended. |
+| **Fast** (default) | Quickest | Included in the installer. Choose Standard if transcripts miss too many words. |
+| **Standard** | About 3 times slower than Fast | More accurate. Included in the installer. |
 | **Best** | 2 to 3 times slower than Standard | Most accurate. Downloads 1.6 GB once. |
 
-Choosing **Fast** or **Best** the first time asks to download it. That download is the only
-time the app uses the internet; afterwards it works offline. Stop the app before changing
-accuracy or folders.
+Choosing **Best** the first time asks to download it. That download is the only time the app
+uses the internet; afterwards it works offline. Stop the app before changing accuracy or
+folders. Changing accuracy never redoes recordings that already have a transcript: only new
+ones use the new setting.
 
 Measured on an Apple M5 MacBook, a 5-minute call takes about 13 seconds (Fast), 38 seconds
 (Standard) or 99 seconds (Best). Older or Windows computers may be several times slower.
 
-### Speed: how many CPU cores to use
+### Speed: several recordings at once
 
-Under Accuracy, the window shows how many of the computer's CPU cores the app uses and how
-long a 5-minute call takes. To find the best setting for your computer, stop the app and click
-**Check speed...**, then **Start check**. It transcribes a 1-minute sample call using 2, 4, 6 and
-8 cores (never more than the computer has), which takes about 1 to 3 minutes.
+Under **Speed**, **CPU cores** is how many of the computer's cores the app uses in all. It
+starts at all of them, the fastest setting; choose fewer if the computer needs to stay quick for
+other work while the app runs. It can be changed at any time: while running, it applies as each
+recording finishes, and nothing in progress is interrupted.
 
-One row is marked **Recommended**: the fewest cores that are within 10% of the fastest. Fewer
-cores keep the computer responsive for other work. Select a row and click **Use this**; it
-applies from the next Start. More cores do not always help: on an Apple M5, 8 cores were no
-faster than 4. If you change Accuracy, check the speed again.
+One recording does not get much faster with more cores, so the app shares the cores out over
+**several recordings at once**: 1 core each with Fast, 2 each with Standard and Best (the
+fastest splits measured). The line under the setting says how, for example *10 recordings at
+once, 1 core each*, and **Now** shows the recordings in progress, for
+example *call-0412.wav and 4 more*. Best uses much more memory, so on computers with less memory
+it runs fewer recordings at once.
+
+To find the fastest setting for your computer, click **Check speed...**, then **Start check**. It
+times a 1-minute sample call at a few core counts, each split into recordings at once the same
+way, which takes a few minutes. If the app is running, transcribing pauses during the check (the
+window says so) and carries on by itself afterwards; recordings that were in progress are
+started again. The fastest row is marked and selected: click **Use this**. If you change
+Accuracy, check the speed again.
 
 ### What a transcript looks like
 
@@ -144,11 +154,24 @@ transcripts folder (`Team A/call-0412.wav` becomes `Team A/call-0412.txt`):
 Recording: Team A/call-0412.wav
 Length: 05:00
 Transcribed: 2026-11-28 09:31:12
-Model: small.en
+Model: base.en
 
 [00:00] Good afternoon, you are through to Northfield Home Insurance.
 [00:06] Can I start by taking your policy number please?
 ```
+
+### All transcripts in one file
+
+The top of the transcripts folder also has **All transcripts.txt** and **All transcripts.pdf**,
+with every transcript in one place, oldest first.
+
+- The text file gets each new transcript the moment it is written. Transcripts made before this
+  feature existed are added the first time the app runs.
+- The PDF is remade from the text file when the app has nothing left to do, and every 10
+  minutes while it is busy, so it can be up to 10 minutes behind during a long catch-up.
+- On Windows, a PDF that is open in a PDF reader cannot be replaced: it is updated after the
+  reader is closed.
+- If either file is deleted, the app makes it again from all the transcripts.
 
 There are no speaker labels in this version. Supported recordings: `.wav`, `.mp3`, `.m4a`,
 `.ogg`, `.flac`.
@@ -202,9 +225,24 @@ Your transcripts are never deleted.
 - `src/call_transcriber/core/`: plain Python, no Qt (a test enforces this): scanning,
   readiness check, skip-if-done, transcript writing, the Failed list, model downloads,
   keep-awake, start at login, the self-test, and the worker thread (`service.py`).
+- Several recordings at once: `core/parallel.py` splits the chosen cores (`cpu_threads`, the total;
+  default all) into engines of `PER_RECORDING` threads each (1 for Fast, 2 for Standard and Best,
+  measured; see the module), capped so the engines' models fit in half the computer's memory. `core/service.py` keeps one thread for all bookkeeping and gives
+  work to the engine processes, which run side by side (`SubprocessTranscriber.begin` / `poll` /
+  `cancel`). A change while running adds or retires engines and reloads them with the new thread
+  count between recordings; Stop ends every engine at once.
 - `src/call_transcriber/core/speedcheck.py`: "Check speed" times a bundled 60-second call
-  (`resources/speedcheck/call-60s.flac`) at 2, 4, 6 and 8 threads and recommends the fewest
-  within 10% of the fastest. The chosen value is saved per user (`cpu_threads`, default 4).
+  (`resources/speedcheck/call-60s.flac`) at a few core counts, each split into engines the same
+  way, all transcribing together, and recommends the fastest. The chosen value and every measured
+  time are saved per user (`cpu_threads`, `speed_results`). A check while running stops the
+  worker, measures, then starts it again.
+- `src/call_transcriber/core/combined.py`: `All transcripts.txt` (appended after each save,
+  backfilled from existing transcripts on each scan) and `All transcripts.pdf` (ReportLab,
+  remade when idle or every 10 minutes, written to a temporary file then renamed). A recording
+  whose transcript would take the combined file's name uses the alternate name instead.
+- `src/call_transcriber/core/eta.py`: the time-left estimate. It divides the recent processing
+  time by the recent bytes, per file type, and multiplies that by the bytes still waiting (file
+  sizes come from the scan, so no file is opened to estimate).
 - `src/call_transcriber/gui/`: a thin PySide6 layer (window, tray / menu bar, single instance).
 - `packaging/`: PyInstaller spec, Inno Setup script, dmg script, model fetch, licence collection.
 - `.github/workflows/build.yml`: builds both installers, self-tests them, uploads them.
@@ -218,7 +256,7 @@ Setting `CALL_TRANSCRIBER_HOME` points the app at another folder (useful for tes
 ```sh
 uv venv --python 3.12 .venv && source .venv/bin/activate
 uv pip install -r requirements.lock && uv pip install --no-deps -e .
-python packaging/fetch_model.py          # small.en into build/models, checksum verified
+python packaging/fetch_model.py          # base.en and small.en into build/models, checksum verified
 python -m pytest                         # unit, GUI and integration tests
 python -m call_transcriber               # run the app from source
 ```
@@ -238,8 +276,8 @@ sh packaging/macos/make_dmg.sh
 
 ### The self-test
 
-`--self-test` transcribes short bundled samples (one in each audio format) with the bundled
-model while all network access is blocked, checks the words, checks that a corrupt file lands
+`--self-test` transcribes short bundled samples (one in each audio format) with each bundled
+model (Fast and Standard) while all network access is blocked, checks the words, checks that a corrupt file lands
 in the Failed list, and exits 0 on success. The report is printed and saved to
 `logs/self-test.txt` in the app data folder. CI runs it on the app inside the dmg and on the
 Windows app after a silent install. On a staff PC it can be run as:
@@ -294,6 +332,8 @@ inside the app in the `licenses` folder (`packaging/collect_licenses.py`).
 | protobuf | 7.36.2 | BSD-3-Clause |
 | httpx2, httpcore2, h11, anyio, idna, click, fsspec, filelock | various | BSD-3-Clause / MIT |
 | PyYAML, truststore | 6.0.4, 0.10.5 | MIT |
+| reportlab (makes the combined PDF) | 5.1.2 | BSD |
+| pillow, charset-normalizer (used by reportlab) | 13.0.0, 3.5.3 | MIT-CMU (HPND), MIT |
 | tqdm | 4.70.1 | MPL-2.0 and MIT |
 | packaging, typing_extensions | 26.4, 4.16.0 | Apache-2.0 or BSD-2-Clause, PSF-2.0 |
 | Python | 3.12 | PSF licence |

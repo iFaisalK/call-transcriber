@@ -25,7 +25,7 @@ def test_an_override_folder_is_honoured_for_tests_and_support():
 def test_defaults_on_first_run(tmp_path):
     s = Settings.load(tmp_path / "settings.json")
     assert (s.recordings_dir, s.transcripts_dir, s.accuracy, s.autostart, s.was_running) == (
-        None, None, "standard", False, False)
+        None, None, "fast", False, False)
 
 
 def test_settings_survive_a_restart(tmp_path):
@@ -36,9 +36,15 @@ def test_settings_survive_a_restart(tmp_path):
         "/r", "/t", "best", True, True)
 
 
-def test_an_unknown_accuracy_falls_back_to_standard(tmp_path):
+def test_an_unknown_accuracy_falls_back_to_fast(tmp_path):
     f = tmp_path / "settings.json"
     f.write_text(json.dumps({"accuracy": "ultra"}), encoding="utf-8")
+    assert Settings.load(f).accuracy == "fast"
+
+
+def test_an_accuracy_chosen_before_fast_became_the_default_is_kept(tmp_path):
+    f = tmp_path / "settings.json"
+    f.write_text(json.dumps({"accuracy": "standard"}), encoding="utf-8")
     assert Settings.load(f).accuracy == "standard"
 
 
@@ -57,20 +63,38 @@ def test_a_damaged_settings_file_gives_defaults(tmp_path):
 
 # --- CPU cores chosen after a speed check --------------------------------------------------------
 
-def test_cores_default_to_the_measured_four_and_no_speed_check_yet(tmp_path):
+def test_cores_default_to_all_of_them_and_no_speed_check_yet(tmp_path):
     s = Settings.load(tmp_path / "settings.json")
-    assert (s.cpu_threads, s.speed_checked_with, s.seconds_per_five_minutes) == (4, None, None)
+    assert (s.cpu_threads, s.speed_checked_with, s.speed_results) == (None, None, {})
 
 
 def test_chosen_cores_and_the_speed_check_result_survive_a_restart(tmp_path):
     f = tmp_path / "settings.json"
-    Settings(cpu_threads=6, speed_checked_with="best", seconds_per_five_minutes=61.5).save(f)
+    Settings(cpu_threads=6, speed_checked_with="best", speed_results={4: 80.0, 6: 61.5}).save(f)
     s = Settings.load(f)
-    assert (s.cpu_threads, s.speed_checked_with, s.seconds_per_five_minutes) == (6, "best", 61.5)
+    assert (s.cpu_threads, s.speed_checked_with, s.speed_results) == (6, "best", {4: 80.0, 6: 61.5})
 
 
-def test_an_impossible_core_count_falls_back_to_four(tmp_path):
+def test_an_impossible_core_count_falls_back_to_all_cores(tmp_path):
     f = tmp_path / "settings.json"
     for bad in (0, -2, 500, "8", 2.5, True):
         f.write_text(json.dumps({"cpu_threads": bad}), encoding="utf-8")
-        assert Settings.load(f).cpu_threads == 4, bad
+        assert Settings.load(f).cpu_threads is None, bad
+
+
+def test_a_speed_result_from_version_1_1_is_not_used(tmp_path):
+    # It timed one recording at a time; speeds now mean several at once, so check again.
+    f = tmp_path / "settings.json"
+    f.write_text(json.dumps({"cpu_threads": 4, "speed_checked_with": "standard",
+                             "seconds_per_five_minutes": 37.5}), encoding="utf-8")
+    s = Settings.load(f)
+    assert (s.cpu_threads, s.speed_results) == (4, {})
+
+
+def test_damaged_speed_results_are_ignored(tmp_path):
+    f = tmp_path / "settings.json"
+    f.write_text(json.dumps({"speed_results": {"4": 30.0, "x": 5, "6": -1, "0": 9, "8": "fast"}}),
+                 encoding="utf-8")
+    assert Settings.load(f).speed_results == {4: 30.0}
+    f.write_text(json.dumps({"speed_results": [1, 2]}), encoding="utf-8")
+    assert Settings.load(f).speed_results == {}

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from .combined import is_combined_file
 from .paths import alternate_transcript_path, is_audio_file, primary_transcript_path
 from .transcript import transcript_owner
 
@@ -94,6 +95,9 @@ def transcript_status(
     and the other uses call.mp3.txt, so neither is ever skipped.
     """
     primary = primary_transcript_path(recordings_root, transcripts_root, recording.path)
+    if is_combined_file(primary, transcripts_root):  # "All transcripts.wav" must not look done
+        alternate = alternate_transcript_path(recordings_root, transcripts_root, recording.path)
+        return TranscriptStatus(exists(alternate), alternate)
     if not recording.clash:
         return TranscriptStatus(exists(primary), primary)
 

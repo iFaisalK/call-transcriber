@@ -46,13 +46,13 @@ jobs:
           python -m pip install -r requirements.lock
           python -m pip install --no-deps -e .
 
-      - name: Cache the bundled model
+      - name: Cache the bundled models
         uses: actions/cache@v4
         with:
           path: build/models
-          key: model-small.en-d1d751a5f8271d482d14ca55d9e2deeebbae577f
+          key: models-base.en-3d3d5dee-small.en-d1d751a5
 
-      - name: Fetch the bundled model (small.en, checksum verified)
+      - name: Fetch the bundled models (base.en and small.en, checksum verified)
         run: python packaging/fetch_model.py
 
       - name: Tests

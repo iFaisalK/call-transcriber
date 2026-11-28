@@ -1,4 +1,4 @@
-"""--self-test: transcribe the bundled samples with the bundled model, offline, and check them.
+"""--self-test: transcribe the bundled samples with each bundled model, offline, and check them.
 
 Exit code 0 means the packaged app works on this computer: native libraries load, every
 audio format decodes, the VAD model is present, transcripts are written, and a corrupt file
@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 from .. import __version__
+from .combined import COMBINED_PDF, COMBINED_TXT
 from .engine import SubprocessTranscriber
 from .failures import FailureStore
 from .models import MODELS, find_model
@@ -52,13 +53,32 @@ def _words(text: str) -> str:
 def run_self_test(bundled_models_dir: Path, report: Callable[[str], None] = print, timeout: float = 600) -> int:
     report(f"Call Transcriber {__version__} self-test on {platform.platform()} ({platform.machine()}),"
            f" Python {sys.version.split()[0]}")
-    spec = MODELS["standard"]
-    model_dir = find_model(spec, downloads_dir=Path(bundled_models_dir) / "_none_", bundled_dir=bundled_models_dir)
-    if model_dir is None:
-        report(f"FAIL: bundled model {spec.model_name} not found in {bundled_models_dir}")
-        return 2
+    bundled = [spec for spec in MODELS.values() if spec.bundled]
+    model_dirs = {}
+    for spec in bundled:
+        folder = find_model(spec, downloads_dir=Path(bundled_models_dir) / "_none_", bundled_dir=bundled_models_dir)
+        if folder is None:
+            report(f"FAIL: bundled model {spec.model_name} not found in {bundled_models_dir}")
+            return 2
+        model_dirs[spec.key] = folder
     expected: dict[str, list[str]] = json.loads((SAMPLES / "expected.json").read_text(encoding="utf-8"))
 
+    ok = True
+    for spec in bundled:
+        report(f"--- {spec.label} ({spec.model_name})")
+        ok = _check_model(spec, model_dirs[spec.key], expected, report, timeout) and ok
+    if SPEED_SAMPLE.is_file() and SPEED_SAMPLE.stat().st_size > 100_000:
+        report(f"ok   speed-check sample present ({SPEED_SAMPLE.stat().st_size // 1000} KB)")
+    else:
+        report(f"FAIL speed-check sample missing: {SPEED_SAMPLE}")
+        ok = False
+    report("PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+def _check_model(spec, model_dir: Path, expected: dict[str, list[str]], report: Callable[[str], None],
+                 timeout: float) -> bool:
+    """Transcribe every sample and a corrupt file with one model, the way the app does."""
     with offline_guard(), tempfile.TemporaryDirectory(prefix="ct-selftest-") as tmp:
         root = Path(tmp)
         rec, out = root / "recordings", root / "transcripts"
@@ -75,8 +95,8 @@ def run_self_test(bundled_models_dir: Path, report: Callable[[str], None] = prin
         try:  # the same child-process engine the app uses, with the network blocked there too
             engine = SubprocessTranscriber(model_dir, spec.model_name, offline=True)
         except Exception as exc:
-            report(f"FAIL: could not load the model: {exc}")
-            return 1
+            report(f"FAIL: could not load the model {spec.model_name}: {exc}")
+            return False
         report(f"Engine process started and model {spec.model_name} loaded in {time.monotonic() - started:.1f} s")
 
         service = Service(rec, out, lambda: engine,
@@ -87,7 +107,8 @@ def run_self_test(bundled_models_dir: Path, report: Callable[[str], None] = prin
         try:
             deadline = started + timeout
             while time.monotonic() < deadline:
-                if all(t.exists() for t in targets.values()) and service.status.failed >= 1:
+                if (all(t.exists() for t in targets.values()) and service.status.failed >= 1
+                        and (out / COMBINED_PDF).exists()):
                     break
                 if service.status.state == "stopped":
                     break
@@ -116,14 +137,21 @@ def run_self_test(bundled_models_dir: Path, report: Callable[[str], None] = prin
         else:
             report(f"FAIL corrupt.wav not listed as failed (failed list: {failures})")
             ok = False
-        if SPEED_SAMPLE.is_file() and SPEED_SAMPLE.stat().st_size > 100_000:
-            report(f"ok   speed-check sample present ({SPEED_SAMPLE.stat().st_size // 1000} KB)")
+        combined = (out / COMBINED_TXT).read_text(encoding="utf-8") if (out / COMBINED_TXT).exists() else ""
+        owners = [line for line in combined.splitlines() if line.startswith("Recording: ")]
+        if all(any(line.endswith(name) for line in owners) for name in targets):
+            report(f"ok   {COMBINED_TXT} holds all {len(targets)} transcripts")
         else:
-            report(f"FAIL speed-check sample missing: {SPEED_SAMPLE}")
+            report(f"FAIL {COMBINED_TXT} is missing transcripts")
+            ok = False
+        pdf = out / COMBINED_PDF
+        if pdf.exists() and pdf.read_bytes().startswith(b"%PDF-"):
+            report(f"ok   {COMBINED_PDF} written ({pdf.stat().st_size // 1000} KB)")
+        else:
+            report(f"FAIL {COMBINED_PDF} was not written")
             ok = False
         if list(out.rglob("*.partial")):
             report("FAIL unfinished temp files were left behind")
             ok = False
-        report(f"Transcribed {len(targets)} samples in {elapsed:.1f} s")
-    report("PASS" if ok else "FAIL")
-    return 0 if ok else 1
+        report(f"Transcribed {len(targets)} samples with {spec.model_name} in {elapsed:.1f} s")
+        return ok

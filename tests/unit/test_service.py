@@ -666,3 +666,328 @@ def test_the_engine_is_closed_when_the_worker_stops(tmp_path):
     assert wait_for(lambda: service.status.state == "running")
     service.stop(timeout=5)
     assert closed == [True]
+
+
+def test_a_transcript_made_with_another_model_is_kept_not_redone(rig):
+    """Switching accuracy (say Standard to Fast) must not transcribe finished recordings again."""
+    from call_transcriber.core.transcript import format_transcript
+
+    rig.add("call.mp3", mtime=1_000)
+    earlier = format_transcript("call.mp3", 30, datetime(2026, 11, 1), "small.en", [Segment(0, 1, "Hi.")])
+    (rig.out / "call.txt").write_text(earlier, encoding="utf-8")
+    rig.run_until_idle()
+    assert rig.transcriber.calls == []
+    assert (rig.out / "call.txt").read_text(encoding="utf-8") == earlier
+
+
+# --- time left and CPU cores ----------------------------------------------------------------
+
+def test_time_left_is_estimated_once_a_few_recordings_are_done(tmp_path):
+    rigs = []
+    r = Rig(tmp_path, transcriber=FakeTranscriber(on_call=lambda path, stop: rigs[0].clock.advance(2.0)))
+    rigs.append(r)
+    r.service.prepare()
+    for i in range(6):
+        r.add(f"c{i}.mp3", mtime=1_000 + i, data=b"x" * 1000)
+    r.service.step()
+    r.clock.advance(r.settle)
+    assert r.service.status.seconds_left is None
+    for _ in range(3):
+        assert r.service.step() is True
+    status = r.service.status
+    assert status.waiting == 3
+    assert status.seconds_left == pytest.approx(6.0)  # 3 files x 1000 bytes at 2 s per 1000 bytes
+
+
+def test_no_time_left_once_the_queue_is_empty(tmp_path):
+    rigs = []
+    r = Rig(tmp_path, transcriber=FakeTranscriber(on_call=lambda path, stop: rigs[0].clock.advance(1.0)))
+    rigs.append(r)
+    r.service.prepare()
+    for i in range(3):
+        r.add(f"c{i}.mp3", mtime=1_000 + i)
+    r.run_until_idle()
+    assert r.service.status.seconds_left == 0
+
+
+class ThreadAwareTranscriber(FakeTranscriber):
+    def __init__(self):
+        super().__init__()
+        self.cpu_threads = 4
+        self.threads_used = []
+
+    def set_cpu_threads(self, n):
+        self.cpu_threads = n
+
+    def transcribe(self, path, should_stop):
+        self.threads_used.append(self.cpu_threads)
+        return super().transcribe(path, should_stop)
+
+
+def test_a_new_core_count_applies_from_the_next_recording(tmp_path):
+    r = Rig(tmp_path, transcriber=ThreadAwareTranscriber())
+    r.service.prepare()
+    for i in range(3):
+        r.add(f"c{i}.mp3", mtime=1_000 + i)
+    r.service.step()
+    r.clock.advance(r.settle)
+    assert r.service.step() is True
+    r.service.set_cpu_threads(6)
+    r.run_until_idle()
+    assert r.transcriber.threads_used == [4, 6, 6]
+
+
+def test_a_core_count_chosen_while_starting_is_not_lost(tmp_path):
+    r = Rig(tmp_path, transcriber=ThreadAwareTranscriber())
+    r.service.set_cpu_threads(2)  # before the engine exists
+    r.service.prepare()
+    r.add("c.mp3", mtime=1_000)
+    r.run_until_idle()
+    assert r.transcriber.threads_used == [2]
+
+
+def test_engines_that_cannot_change_cores_are_left_alone(rig):
+    rig.service.set_cpu_threads(6)
+    rig.add("c.mp3", mtime=1_000)
+    rig.run_until_idle()
+    assert rig.transcriber.calls == ["c.mp3"]
+
+
+# --- all transcripts in one text file and one PDF ---------------------------------------------------
+
+def test_every_transcript_also_goes_into_the_combined_text_file(rig):
+    rig.add("a.wav", mtime=1_000)
+    rig.add("sub/b.wav", mtime=2_000)
+    rig.run_until_idle()
+    text = (rig.out / "All transcripts.txt").read_text(encoding="utf-8")
+    assert text.index("Words from a.wav.") < text.index("Words from b.wav.")
+
+
+def test_transcripts_made_before_are_added_to_the_combined_file(rig):
+    from call_transcriber.core.transcript import format_transcript
+
+    rig.add("old.wav", mtime=1_000)
+    (rig.out / "old.txt").write_text(
+        format_transcript("old.wav", 30, datetime(2026, 11, 1), "small.en", [Segment(0, 1, "From before.")]),
+        encoding="utf-8")
+    rig.run_until_idle()
+    assert rig.transcriber.calls == []
+    assert "From before." in (rig.out / "All transcripts.txt").read_text(encoding="utf-8")
+
+
+def test_the_combined_pdf_is_made_once_the_queue_is_idle(rig):
+    rig.add("a.wav", mtime=1_000)
+    rig.run_until_idle()
+    rig.service.step()
+    assert (rig.out / "All transcripts.pdf").read_bytes().startswith(b"%PDF-")
+    assert not list(rig.out.glob("*.partial"))
+
+
+# --- several recordings at once ---------------------------------------------------------------------
+
+class AsyncEngine:
+    """An engine that works in the background: the test decides when each file is done."""
+
+    model_name = "fake.en"
+
+    def __init__(self, registry):
+        self.path = None
+        self.outcome = None
+        self.busy = False
+        self.cpu_threads = 2
+        self.closed = False
+        self.cancelled = []
+        registry.append(self)
+
+    def set_cpu_threads(self, n):
+        self.cpu_threads = n
+
+    def begin(self, path):
+        self.path, self.outcome, self.busy = Path(path), None, True
+
+    def done(self, exc=None):
+        self.outcome = exc or TranscriptionResult(30.0, [Segment(0.0, 1.0, f"Words from {self.path.name}.")])
+
+    def poll(self, timeout=0):
+        if not self.busy or self.outcome is None:
+            return None
+        self.busy = False
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+    def cancel(self):
+        self.cancelled.append(self.path.name)
+        self.busy = False
+
+    def close(self):
+        self.closed = True
+
+
+class ParallelRig(Rig):
+    def __init__(self, tmp_path, workers, settle=10):
+        self.engines = []
+        self.workers = workers
+        super().__init__(tmp_path, settle=settle)
+
+    def factory(self):
+        self.factory_calls += 1
+        return AsyncEngine(self.engines)
+
+    def new_service(self):
+        service = super().new_service()
+        service.set_parallel(self.workers, 2)
+        return service
+
+
+@pytest.fixture
+def prig(tmp_path):
+    r = ParallelRig(tmp_path, workers=3)
+    r.service.prepare()
+    return r
+
+
+def busy_names(r):
+    return sorted(e.path.name for e in r.engines if e.busy)
+
+
+def test_several_recordings_are_transcribed_at_once(prig):
+    for i in range(5):
+        prig.add(f"c{i}.wav", mtime=1_000 + i)
+    prig.service.step()
+    prig.clock.advance(prig.settle)
+    assert prig.service.step() is True
+    assert busy_names(prig) == ["c0.wav", "c1.wav", "c2.wav"]
+    status = prig.service.status
+    assert (status.current, status.others, status.waiting) == ("c0.wav", 2, 2)
+
+
+def test_each_finished_recording_is_saved_and_its_engine_takes_the_next(prig):
+    for i in range(4):
+        prig.add(f"c{i}.wav", mtime=1_000 + i)
+    prig.service.step()
+    prig.clock.advance(prig.settle)
+    prig.service.step()
+    prig.engines[1].done()  # c1 finishes first
+    prig.service.step()
+    assert (prig.out / "c1.txt").read_text(encoding="utf-8").endswith("[00:00] Words from c1.wav.\n")
+    assert not (prig.out / "c0.txt").exists()
+    assert busy_names(prig) == ["c0.wav", "c2.wav", "c3.wav"]
+
+
+def test_a_recording_is_never_given_to_two_engines(prig):
+    prig.add("only.wav", mtime=1_000)
+    prig.service.step()
+    prig.clock.advance(prig.settle)
+    for _ in range(3):
+        prig.service.step()
+    assert busy_names(prig) == ["only.wav"]
+
+
+def test_stop_abandons_every_recording_in_progress(tmp_path):
+    r = ParallelRig(tmp_path, workers=2, settle=0)
+    for i in range(3):
+        r.add(f"c{i}.wav", mtime=1_000 + i)
+    r.service.start()
+    assert wait_for(lambda: len(busy_names(r)) == 2)
+    assert r.service.stop(timeout=5)
+    assert sorted(n for e in r.engines for n in e.cancelled) == ["c0.wav", "c1.wav"]
+    assert all(e.closed for e in r.engines)
+    assert not list(r.out.glob("*.txt"))
+
+
+def test_one_engine_crashing_only_fails_its_own_recording(prig):
+    for i in range(3):
+        prig.add(f"c{i}.wav", mtime=1_000 + i)
+    prig.service.step()
+    prig.clock.advance(prig.settle)
+    prig.service.step()
+    prig.engines[0].done(RecordingError("The transcription engine stopped unexpectedly"))
+    prig.engines[1].done()
+    prig.service.step()
+    assert [f.name for f in prig.service.failures()] == ["c0.wav"]
+    assert (prig.out / "c1.txt").exists()
+    assert busy_names(prig) == ["c2.wav"]
+
+
+def test_more_engines_can_be_added_while_running(prig):
+    for i in range(6):
+        prig.add(f"c{i}.wav", mtime=1_000 + i)
+    prig.service.step()
+    prig.clock.advance(prig.settle)
+    prig.service.step()
+    prig.service.set_parallel(5, 2)
+    prig.service.step()
+    assert len(busy_names(prig)) == 5
+
+
+def test_fewer_engines_take_effect_as_recordings_finish(prig):
+    for i in range(6):
+        prig.add(f"c{i}.wav", mtime=1_000 + i)
+    prig.service.step()
+    prig.clock.advance(prig.settle)
+    prig.service.step()
+    prig.service.set_parallel(1, 2)
+    prig.service.step()
+    assert len(busy_names(prig)) == 3  # nothing in progress is interrupted
+    for e in prig.engines:
+        if e.busy:
+            e.done()
+    prig.service.step()
+    assert len(busy_names(prig)) == 1
+    assert sum(e.closed for e in prig.engines) == 2
+
+
+def test_an_engine_that_cannot_start_leaves_the_others_working(tmp_path):
+    r = ParallelRig(tmp_path, workers=3)
+    real = r.factory
+
+    def factory():
+        if r.factory_calls >= 2:
+            r.factory_calls += 1
+            raise RuntimeError("not enough memory")
+        return real()
+
+    r.factory = factory
+    r.service = r.new_service()
+    r.service.prepare()
+    for i in range(3):
+        r.add(f"c{i}.wav", mtime=1_000 + i)
+    r.service.step()
+    r.clock.advance(r.settle)
+    r.service.step()
+    assert len(busy_names(r)) == 2
+
+
+def test_cores_per_recording_are_applied_to_every_engine(prig):
+    for i in range(3):
+        prig.add(f"c{i}.wav", mtime=1_000 + i)
+    prig.service.set_parallel(3, 3)
+    prig.service.step()
+    prig.clock.advance(prig.settle)
+    prig.service.step()
+    assert [e.cpu_threads for e in prig.engines] == [3, 3, 3]
+
+
+def test_time_left_allows_for_recordings_done_at_once(tmp_path):
+    from call_transcriber.core.eta import TimeLeftEstimator
+
+    eta = TimeLeftEstimator(min_files=1)
+    eta.record(".wav", 1000, 4.0)
+    r = ParallelRig(tmp_path, workers=2)
+    r.service = Service(r.rec, r.out, r.factory, FailureStore(r.data / "f.json"), DailyCounter(r.data / "s.json"),
+                        clock=r.clock, settle_seconds=r.settle, workers=2, eta=eta)
+    r.service.prepare()
+    for i in range(2):
+        r.add(f"c{i}.wav", mtime=1_000 + i, data=b"x" * 1000)
+    r.service.step()
+    assert r.service.status.seconds_left == pytest.approx(4.0)  # 8 s of work, two at a time
+
+
+def wait_for(condition, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return False

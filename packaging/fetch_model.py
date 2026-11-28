@@ -1,7 +1,7 @@
-"""Download the bundled Standard model (small.en) into build/models, checksum-verified.
+"""Download the bundled models (Fast: base.en, Standard: small.en) into build/models, checksum-verified.
 
 Run from the repository root before building:  python packaging/fetch_model.py
-Does nothing if a complete copy is already there.
+Skips any model that is already complete there.
 """
 
 import sys
@@ -15,11 +15,10 @@ from call_transcriber.core.models import MODELS, download_model, find_model  # n
 DEST = ROOT / "build" / "models"
 
 
-def main() -> int:
-    spec = MODELS["standard"]
+def fetch(spec) -> None:
     if find_model(spec, DEST, None):
         print(f"{spec.model_name} already present in {DEST}")
-        return 0
+        return
     last = [-1]
 
     def progress(done, total):
@@ -31,6 +30,12 @@ def main() -> int:
     print(f"Downloading {spec.model_name} ({spec.download_size / 1e6:.0f} MB) from {spec.repo}@{spec.revision[:8]}")
     download_model(spec, DEST, progress=progress)
     print(f"Saved to {DEST / spec.model_name}")
+
+
+def main() -> int:
+    for spec in MODELS.values():
+        if spec.bundled:
+            fetch(spec)
     return 0
 
 

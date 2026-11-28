@@ -1,6 +1,6 @@
 # PyInstaller build for Windows (folder, wrapped by Inno Setup) and macOS (.app, wrapped in a .dmg).
 # Run from the repository root:  pyinstaller packaging/call_transcriber.spec --noconfirm
-# Needs build/models/small.en (packaging/fetch_model.py) and build/licenses (packaging/collect_licenses.py).
+# Needs build/models/base.en and small.en (packaging/fetch_model.py) and build/licenses (packaging/collect_licenses.py).
 
 import re
 import sys
@@ -12,16 +12,18 @@ ROOT = Path(SPECPATH).parent
 APP_NAME = "Call Transcriber"
 WIN_NAME = "CallTranscriber"
 VERSION = re.search(r'__version__ = "([^"]+)"', (ROOT / "src/call_transcriber/__init__.py").read_text()).group(1)
-MODEL = ROOT / "build" / "models" / "small.en"
+MODELS = ROOT / "build" / "models"
+BUNDLED = ("base.en", "small.en")  # Fast (the default) and Standard; Best is downloaded on request
 LICENSES = ROOT / "build" / "licenses"
 is_mac = sys.platform == "darwin"
 
-for needed, how in ((MODEL / "model.bin", "packaging/fetch_model.py"), (LICENSES, "packaging/collect_licenses.py")):
+for needed, how in (*((MODELS / m / "model.bin", "packaging/fetch_model.py") for m in BUNDLED),
+                    (LICENSES, "packaging/collect_licenses.py")):
     if not needed.exists():
         raise SystemExit(f"Missing {needed}: run python {how} first")
 
 datas = [
-    (str(MODEL), "models/small.en"),  # the bundled Standard model
+    *((str(MODELS / m), f"models/{m}") for m in BUNDLED),
     (str(ROOT / "src" / "call_transcriber" / "resources"), "call_transcriber/resources"),
     (str(LICENSES), "licenses"),
 ]

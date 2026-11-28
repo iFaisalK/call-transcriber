@@ -18,7 +18,7 @@ from ..core.bundle import bundled_models_dir
 from ..core.settings import app_data_dir
 from .controller import Controller
 from .icons import app_icon, tray_icon
-from .main_window import MainWindow, tray_place
+from .main_window import MainWindow, now_text, tray_place, waiting_text
 
 log = logging.getLogger(__name__)
 
@@ -103,9 +103,9 @@ class Tray(QObject):
         state = {"stopped": "Stopped", "starting": "Starting", "running": "Running", "stopping": "Stopping"}
         tip = f"{APP_NAME}: {state[status.state]}"
         if status.current:
-            tip += f"\nNow: {status.current}"
+            tip += f"\nNow: {now_text(status)}"
         if status.waiting:
-            tip += f"\nWaiting: {status.waiting}"
+            tip += f"\nWaiting: {waiting_text(status)}"
         self.icon.setToolTip(tip)
 
     def _activated(self, reason) -> None:

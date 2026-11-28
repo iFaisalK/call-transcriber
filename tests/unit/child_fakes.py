@@ -16,6 +16,8 @@ class _FakeEngine:
         name = Path(path).name
         if name.startswith("slow"):
             time.sleep(60)
+        if name.startswith("pause"):
+            time.sleep(1.0)
         if name.startswith("crash"):
             os._exit(3)  # like a native crash inside the decoder
         if name.startswith("bad"):

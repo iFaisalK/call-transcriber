@@ -12,12 +12,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build" / "licenses"
-ROOTS = ["faster-whisper", "av", "PySide6-Essentials", "truststore"]
+ROOTS = ["faster-whisper", "av", "PySide6-Essentials", "truststore", "reportlab"]
 LICENSE_FILE = re.compile(r"(LICEN[CS]E|COPYING|NOTICE|AUTHORS)", re.I)
 
 MODEL_NOTICE = """Whisper models
 ==============
-small.en (bundled), base.en and large-v3-turbo (downloaded on request) are OpenAI Whisper
+base.en and small.en (bundled) and large-v3-turbo (downloaded on request) are OpenAI Whisper
 weights released under the MIT licence, converted to CTranslate2 format by SYSTRAN
 (Systran/faster-whisper-*) and by Mobius Labs (now dropbox-dash/faster-whisper-large-v3-turbo),
 also under the MIT licence.

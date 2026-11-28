@@ -55,3 +55,21 @@ packaging/         PyInstaller spec, Inno Setup script, dmg script, licence coll
   ending the child makes Stop take under a second, and a decoder crash only fails that file.
 - A recording that stays unchanged but cannot be opened for 10 minutes is listed as failed
   ("unreadable"); brief locks are retried.
+- Fast (base.en) is the default and ships in the installer together with Standard (small.en), so
+  both work offline from the first launch; only Best is downloaded. A saved choice is kept.
+- Whether a recording is done depends only on its transcript file existing, never on the model
+  that wrote it, so changing accuracy does not redo finished recordings.
+- CPU cores can be changed at any time: the engine process is reloaded with the new count
+  before the next file, never during one. Check speed also works while running: it stops the
+  worker (the current file is redone), measures with nothing else on the CPU, then starts again.
+- Time left is estimated from file sizes (known from the scan) and the recent time per byte for
+  each file type, so no recording has to be opened just to estimate.
+- Several recordings at once (replaces "one file at a time" from the brief, at the client's
+  request): one Whisper recording barely speeds up past a few threads, so the chosen cores are
+  split into several engine processes (1 thread each for Fast, 2 for Standard and Best: the
+  fastest splits measured on real calls), capped by memory. The worker thread
+  still does all the bookkeeping itself; only the engines run in parallel, so saving, the Failed
+  list and the counts are never shared between threads. CPU cores now means the total, default
+  all of them, and Check speed recommends the fastest.
+- All transcripts in one place: `All transcripts.txt` (appended as each transcript is saved) and
+  `All transcripts.pdf` (ReportLab, remade when idle and at most every 10 minutes while busy).

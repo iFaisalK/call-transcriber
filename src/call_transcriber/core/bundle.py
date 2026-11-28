@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 def bundled_models_dir() -> Path:
-    """The folder holding the bundled small.en model.
+    """The folder holding the bundled models (base.en and small.en).
 
     Packaged app: inside the bundle. Development: build/models (see packaging/fetch_model.py).
     """

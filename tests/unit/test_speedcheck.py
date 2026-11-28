@@ -13,16 +13,16 @@ from call_transcriber.core.speedcheck import (
 # --- which core counts to try -------------------------------------------------------------------
 
 @pytest.mark.parametrize("cpus, expected", [
-    (10, [2, 4, 6, 8]),
-    (16, [2, 4, 6, 8]),
+    (10, [2, 4, 5, 8, 10]),
+    (16, [2, 4, 8, 14, 16]),
     (8, [2, 4, 6, 8]),
-    (6, [2, 4, 6]),
+    (6, [2, 3, 4, 6]),
     (4, [2, 4]),
-    (3, [2, 3]),
+    (3, [1, 2, 3]),
     (2, [1, 2]),
     (1, [1]),
 ])
-def test_tries_even_core_counts_up_to_eight_and_never_more_than_the_computer_has(cpus, expected):
+def test_tries_a_few_core_counts_up_to_all_of_them(cpus, expected):
     assert candidate_threads(cpus) == expected
 
 
@@ -36,18 +36,13 @@ def r(threads, seconds):
     return SpeedResult(threads=threads, seconds=seconds, audio_seconds=60.0)
 
 
-def test_recommends_the_fastest_when_more_cores_clearly_help():
+def test_recommends_the_fastest():
     assert recommend([r(2, 30), r(4, 18), r(6, 13), r(8, 10)]) == 8
+    assert recommend([r(2, 14), r(4, 8.2), r(6, 7.9), r(8, 8.4)]) == 6
 
 
-def test_recommends_fewer_cores_when_more_barely_help():
-    # Like the M5: 8 threads were no faster than 4. Fewer cores keeps the PC responsive.
-    assert recommend([r(2, 14), r(4, 8.2), r(6, 7.9), r(8, 8.4)]) == 4
-
-
-def test_within_ten_percent_of_the_fastest_counts_as_as_good():
-    assert recommend([r(2, 11.0), r(4, 10.0)]) == 2
-    assert recommend([r(2, 11.1), r(4, 10.0)]) == 4
+def test_a_tie_goes_to_fewer_cores():
+    assert recommend([r(2, 10.0), r(4, 10.0)]) == 2
 
 
 def test_speed_figures_for_staff():
@@ -129,3 +124,15 @@ def test_durations_read_naturally(seconds, text):
     from call_transcriber.core.speedcheck import format_duration
 
     assert format_duration(seconds) == text
+
+
+def test_several_recordings_at_once_are_timed_together(tmp_path):
+    clock, engines = FakeClock(), []
+    results = run_speed_check(tmp_path, "small.en", [4, 8], engine_factory=factory(clock, engines), clock=clock,
+                              split=lambda cores: (cores // 2, 2))
+    assert [e.threads for e in engines] == [2, 2, 2, 2, 2, 2]
+    assert all(e.runs == 2 for e in engines) and all(e.closed for e in engines)
+    # The fake engines run one after another on the fake clock, 20 s each, so the time per
+    # recording comes out at 20 s; real ones overlap, which is what makes it faster.
+    assert [x.seconds for x in results] == pytest.approx([20.0, 20.0])
+    assert [x.threads for x in results] == [4, 8]

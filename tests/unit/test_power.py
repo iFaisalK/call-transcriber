@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 
@@ -7,7 +8,9 @@ from call_transcriber.core.power import make_keep_awake
 
 
 def assertions():
-    return subprocess.run(["pmset", "-g", "assertions"], capture_output=True, text=True).stdout
+    """This process's power assertions only (a running copy of the app holds its own)."""
+    out = subprocess.run(["pmset", "-g", "assertions"], capture_output=True, text=True).stdout
+    return "\n".join(line for line in out.splitlines() if f"pid {os.getpid()}(" in line)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS power assertions")

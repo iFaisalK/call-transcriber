@@ -14,7 +14,7 @@ def env(tmp_path, qapp):
 
 
 def make_controller(tmp_path, autostart=None, downloader=None, settings=None, speed_checker=None,
-                    cpu_count=10, factory_calls=None):
+                    cpu_count=10, factory_calls=None, transcribers=None):
     data = tmp_path / "appdata"
     if settings:
         settings.save(data / "settings.json")
@@ -27,7 +27,13 @@ def make_controller(tmp_path, autostart=None, downloader=None, settings=None, sp
     def factory(model_dir, spec, cpu_threads):
         if factory_calls is not None:
             factory_calls.append(cpu_threads)
-        return lambda: FakeTranscriber()
+
+        def make():
+            t = FakeTranscriber(cpu_threads)
+            if transcribers is not None:
+                transcribers.append(t)
+            return t
+        return make
 
     c = Controller(
         app_data=data,
@@ -38,6 +44,7 @@ def make_controller(tmp_path, autostart=None, downloader=None, settings=None, sp
         keep_awake=lambda busy: None,
         service_options={"settle_seconds": 0, "scan_interval": 0.05, "idle_wait": 0.02},
         catalogue=TINY_MODELS,
+        memory=64 * 1024 ** 3,
         **kwargs,
     )
     return c
@@ -94,7 +101,7 @@ def test_start_transcribes_and_stop_stops(env):
     c.stop()
     assert pump_until(lambda: c.status().state == "stopped")
     assert Settings.load(tmp_path / "appdata" / "settings.json").was_running is False
-    assert {"starting", "running", "stopped"} <= {s.state for s in seen}
+    assert pump_until(lambda: {"starting", "running", "stopped"} <= {s.state for s in seen})
 
 
 def test_quitting_while_running_remembers_to_resume(env):
@@ -135,10 +142,11 @@ def test_status_when_stopped_still_shows_saved_counts(env):
 
 # --- accuracy and the one-time download ------------------------------------------------------------
 
-def test_standard_is_the_default_and_is_bundled(env):
+def test_fast_is_the_default_and_fast_and_standard_are_bundled(env):
     tmp_path, _, _ = env
     c = make_controller(tmp_path)
-    assert c.settings.accuracy == "standard"
+    assert c.settings.accuracy == "fast"
+    assert c.model_available("fast")
     assert c.model_available("standard")
     assert not c.model_available("best")
 
@@ -147,7 +155,7 @@ def test_choosing_a_model_that_is_not_downloaded_does_not_switch(env):
     tmp_path, _, _ = env
     c = make_controller(tmp_path)
     assert c.set_accuracy("best") is False
-    assert c.settings.accuracy == "standard"
+    assert c.settings.accuracy == "fast"
 
 
 def test_downloading_a_model_reports_progress_then_switches_to_it(env):
@@ -182,10 +190,10 @@ def test_a_failed_download_keeps_the_previous_choice(env):
     c = make_controller(tmp_path, downloader=offline)
     finished = []
     c.downloadFinished.connect(lambda key, error: finished.append((key, error)))
-    c.download("fast")
+    c.download("best")
     assert pump_until(lambda: finished)
     assert "internet" in finished[0][1]
-    assert c.settings.accuracy == "standard"
+    assert c.settings.accuracy == "fast"
 
 
 # --- start automatically -----------------------------------------------------------------------------
@@ -232,16 +240,17 @@ def test_start_uses_the_chosen_number_of_cores(env):
     tmp_path, rec, out = env
     calls = []
     c = make_controller(tmp_path, settings=Settings(str(rec), str(out), cpu_threads=6), factory_calls=calls)
+    assert c.parallel() == (6, 1)
     c.start()
     c.shutdown(timeout=5)
-    assert calls == [6]
+    assert calls == [1]  # cores for each of the 6 recordings at once (Fast)
 
 
 def test_speed_check_tries_each_core_count_and_recommends_one(env):
     tmp_path, _, _ = env
     seen = {}
 
-    def checker(model_dir, model_name, counts, progress, should_cancel):
+    def checker(model_dir, model_name, counts, progress, should_cancel, **_):
         seen.update(model_name=model_name, counts=counts)
         for i, t in enumerate(counts, 1):
             progress(i, len(counts), t)
@@ -253,15 +262,15 @@ def test_speed_check_tries_each_core_count_and_recommends_one(env):
     c.speedFinished.connect(lambda results, best, error: finished.append((results, best, error)))
     assert c.check_speed() is None
     assert pump_until(lambda: finished)
-    assert seen == {"model_name": "small.en", "counts": [2, 4, 6, 8]}
-    assert progress == [2, 4, 6, 8]
-    assert finished == [(M5_LIKE, 4, "")]
+    assert seen == {"model_name": "base.en", "counts": [2, 4, 5, 8, 10]}
+    assert progress == [2, 4, 5, 8, 10]
+    assert finished == [(M5_LIKE, 6, "")]  # the fastest
 
 
 def test_speed_check_can_be_cancelled(env):
     tmp_path, _, _ = env
 
-    def slow_checker(model_dir, model_name, counts, progress, should_cancel):
+    def slow_checker(model_dir, model_name, counts, progress, should_cancel, **_):
         while not should_cancel():
             pass
         raise SpeedCheckCancelled()
@@ -275,42 +284,215 @@ def test_speed_check_can_be_cancelled(env):
     assert "cancelled" in finished[0]
 
 
-def test_speed_check_is_refused_while_running(env):
+def running_controller(tmp_path, rec, out, **kwargs):
+    c = make_controller(tmp_path, settings=Settings(str(rec), str(out)), **kwargs)
+    assert c.start() is None
+    assert pump_until(lambda: c.status().state == "running")
+    return c
+
+
+def test_speed_check_while_running_pauses_the_work_then_carries_on(env):
     tmp_path, rec, out = env
-    c = make_controller(tmp_path, settings=Settings(str(rec), str(out)))
-    c.start()
+    states = []
+
+    def checker(model_dir, model_name, counts, progress, should_cancel, **_):
+        states.append(c.status().state)  # nothing else may compete for the CPU while timing
+        return M5_LIKE
+
+    c = running_controller(tmp_path, rec, out, speed_checker=checker)
+    finished = []
+    c.speedFinished.connect(lambda results, best, error: finished.append(error))
     try:
-        assert "stop" in c.check_speed().lower()
+        assert c.check_speed() is None
+        assert pump_until(lambda: finished)
+        assert states == ["stopped"]
+        assert finished == [""]
+        assert pump_until(lambda: c.status().state == "running")
+        assert Settings.load(tmp_path / "appdata" / "settings.json").was_running
     finally:
         c.shutdown(timeout=5)
 
 
-def test_choosing_a_result_saves_the_cores_and_the_measured_speed(env):
+def test_staff_are_told_the_work_is_paused_during_the_check(env):
+    import threading
+
+    tmp_path, rec, out = env
+    release = threading.Event()
+    checking = threading.Event()
+
+    def checker(model_dir, model_name, counts, progress, should_cancel, **_):
+        checking.set()
+        release.wait(5)
+        return M5_LIKE
+
+    c = running_controller(tmp_path, rec, out, speed_checker=checker)
+    seen = []
+    c.statusChanged.connect(seen.append)
+    try:
+        c.check_speed()
+        assert checking.wait(5)
+        assert pump_until(lambda: seen and seen[-1].state == "stopped")
+        assert "paused" in seen[-1].message.lower()
+        assert "paused" in c.status().message.lower()
+        assert "wait" in c.start().lower()  # Start from the tray is refused until the check ends
+    finally:
+        release.set()
+        assert pump_until(lambda: c.status().state == "running")
+        c.shutdown(timeout=5)
+
+
+def test_stop_during_a_paused_check_keeps_it_stopped(env):
+    import threading
+
+    tmp_path, rec, out = env
+    release = threading.Event()
+
+    def checker(model_dir, model_name, counts, progress, should_cancel, **_):
+        release.wait(5)
+        return M5_LIKE
+
+    c = running_controller(tmp_path, rec, out, speed_checker=checker)
+    finished = []
+    c.speedFinished.connect(lambda results, best, error: finished.append(error))
+    c.check_speed()
+    assert pump_until(lambda: c.status().state == "stopped")
+    c.stop()
+    release.set()
+    assert pump_until(lambda: finished)
+    assert pump_until(lambda: not c.is_checking_speed)
+    assert c.status().state == "stopped"
+    assert c.status().message is None
+    c.shutdown(timeout=5)
+
+
+def test_quitting_during_a_check_does_not_start_the_work_again(env):
+    tmp_path, rec, out = env
+
+    def checker(model_dir, model_name, counts, progress, should_cancel, **_):
+        while not should_cancel():
+            pass
+        raise SpeedCheckCancelled()
+
+    c = running_controller(tmp_path, rec, out, speed_checker=checker)
+    c.check_speed()
+    assert pump_until(lambda: c.status().state == "stopped")
+    c.shutdown(timeout=5)
+    assert not c.is_checking_speed
+    assert c.status().state == "stopped"
+    assert Settings.load(tmp_path / "appdata" / "settings.json").was_running  # resumes on next launch
+
+
+def test_cores_can_be_changed_while_running_and_apply_from_the_next_recording(env):
+    tmp_path, rec, out = env
+    transcribers = []
+    c = running_controller(tmp_path, rec, out, transcribers=transcribers)
+    try:
+        assert c.set_cpu_threads(6) is None
+        (rec / "call.wav").write_bytes(b"audio")
+        assert pump_until(lambda: (out / "call.txt").exists())
+        assert transcribers[0].threads_used == [1]  # 6 cores with Fast: 6 recordings at once, 1 core each
+        assert Settings.load(tmp_path / "appdata" / "settings.json").cpu_threads == 6
+    finally:
+        c.shutdown(timeout=5)
+
+
+def test_cores_chosen_while_stopped_are_used_at_the_next_start(env):
+    tmp_path, rec, out = env
+    calls = []
+    c = make_controller(tmp_path, settings=Settings(str(rec), str(out)), factory_calls=calls)
+    c.set_cpu_threads(2)
+    c.start()
+    c.shutdown(timeout=5)
+    assert calls == [1]
+
+
+def test_an_impossible_core_count_is_refused(env):
+    tmp_path, _, _ = env
+    c = make_controller(tmp_path, cpu_count=10)
+    assert c.set_cpu_threads(0)
+    assert c.set_cpu_threads(11)
+    assert c.settings.cpu_threads is None and c.cores == 10
+
+
+def test_core_choices_go_up_to_what_the_computer_has(env):
+    tmp_path, _, _ = env
+    assert make_controller(tmp_path, cpu_count=10).core_choices() == list(range(1, 11))
+
+
+def test_core_choices_include_a_saved_count_above_this_computers(env):
+    tmp_path, _, _ = env
+    c = make_controller(tmp_path, settings=Settings(cpu_threads=4), cpu_count=2)
+    assert c.core_choices() == [1, 2, 3, 4]
+
+
+def test_all_cores_are_used_unless_staff_choose_fewer(env):
+    tmp_path, _, _ = env
+    c = make_controller(tmp_path, cpu_count=10)
+    assert (c.cores, c.parallel()) == (10, (10, 1))
+    c.settings.accuracy = "standard"
+    assert c.parallel() == (5, 2)
+
+
+def test_the_speed_check_times_the_same_split_the_app_uses(env):
+    tmp_path, _, _ = env
+    splits = {}
+
+    def checker(model_dir, model_name, counts, progress, should_cancel, split):
+        splits.update({n: split(n) for n in counts})
+        return M5_LIKE
+
+    c = make_controller(tmp_path, speed_checker=checker, cpu_count=10)
+    finished = []
+    c.speedFinished.connect(lambda results, best, error: finished.append(error))
+    c.check_speed()
+    assert pump_until(lambda: finished)
+    assert splits == {2: (2, 1), 4: (4, 1), 5: (5, 1), 8: (8, 1), 10: (10, 1)}
+
+
+def test_choosing_a_result_saves_the_cores_and_every_measured_speed(env):
     tmp_path, _, _ = env
     c = make_controller(tmp_path)
-    c.use_speed_result(SpeedResult(6, 12.0, 60.0))
+    c.use_speed_result(M5_LIKE[2], M5_LIKE)
     s = Settings.load(tmp_path / "appdata" / "settings.json")
-    assert (s.cpu_threads, s.speed_checked_with, s.seconds_per_five_minutes) == (6, "standard", 60.0)
+    assert (s.cpu_threads, s.speed_checked_with) == (6, "fast")
+    assert s.speed_results == {2: 70.0, 4: 37.5, 6: 37.0, 8: 39.5}
 
 
 def test_speed_summary_before_any_check(env):
     tmp_path, _, _ = env
     c = make_controller(tmp_path, cpu_count=10)
-    assert c.speed_summary() == "Using 4 of 10 CPU cores. Click Check speed to find the best setting for this computer."
+    assert c.speed_summary() == ("10 recordings at once, 1 core each. "
+                                 "Click Check speed to find the fastest setting for this computer.")
 
 
-def test_speed_summary_after_a_check(env):
+def test_speed_summary_for_the_fastest_count(env):
     tmp_path, _, _ = env
     c = make_controller(tmp_path, cpu_count=10)
-    c.use_speed_result(SpeedResult(4, 7.5, 60.0))
-    assert c.speed_summary() == "Using 4 of 10 CPU cores: a 5-minute call takes about 38 s."
-    c.use_speed_result(SpeedResult(2, 30.0, 60.0))
-    assert c.speed_summary() == "Using 2 of 10 CPU cores: a 5-minute call takes about 2 min 30 s."
+    c.use_speed_result(M5_LIKE[2], M5_LIKE)
+    assert c.speed_summary() == ("6 recordings at once, 1 core each. "
+                                 "A 5-minute call takes about 37 s on average (the fastest).")
+
+
+def test_speed_summary_for_another_measured_count(env):
+    tmp_path, _, _ = env
+    c = make_controller(tmp_path, cpu_count=10)
+    c.use_speed_result(M5_LIKE[0], M5_LIKE)
+    assert c.speed_summary() == ("2 recordings at once, 1 core each. A 5-minute call takes about 70 s on average. "
+                                 "Fastest: 6 cores, about 37 s.")
+
+
+def test_speed_summary_for_a_count_that_was_not_measured(env):
+    tmp_path, _, _ = env
+    c = make_controller(tmp_path, cpu_count=10)
+    c.use_speed_result(M5_LIKE[1], M5_LIKE)
+    c.set_cpu_threads(1)
+    assert c.speed_summary() == "One recording at a time, 1 core. 1 core was not measured. Fastest: 6 cores, about 37 s."
 
 
 def test_speed_summary_says_when_the_check_used_another_accuracy(env):
     tmp_path, _, _ = env
     c = make_controller(tmp_path, cpu_count=10)
-    c.use_speed_result(SpeedResult(4, 7.5, 60.0))
+    c.use_speed_result(M5_LIKE[1], M5_LIKE)
     c.settings.accuracy = "best"
-    assert c.speed_summary() == "Using 4 of 10 CPU cores (speed was checked with Standard; check again for Best)."
+    assert c.speed_summary() == ("2 recordings at once, 2 cores each. "
+                                 "Speed was checked with Fast. Click Check speed again for Best.")

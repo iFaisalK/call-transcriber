@@ -1,7 +1,7 @@
-"""Accuracy choices, where their model files live, and the one-time download of Fast and Best.
+"""Accuracy choices, where their model files live, and the one-time download of Best.
 
-Standard (small.en) ships inside the app. Fast and Best are downloaded on first selection
-from Hugging Face at a pinned revision, checked against known sizes and a SHA-256, and
+Fast (base.en, the default) and Standard (small.en) ship inside the app. Best is downloaded on
+first selection from Hugging Face at a pinned revision, checked against known sizes and a SHA-256, and
 only moved into place once complete, so a half-downloaded model is never used.
 """
 
@@ -51,6 +51,7 @@ MODELS: dict[str, ModelSpec] = {
             _ENGLISH_TOKENIZER,
             _ENGLISH_VOCABULARY,
         ),
+        bundled=True,
     ),
     "standard": ModelSpec(
         "standard", "Standard", "small.en", "Systran/faster-whisper-small.en",
@@ -76,7 +77,7 @@ MODELS: dict[str, ModelSpec] = {
     ),
 }
 
-DEFAULT_MODEL = "standard"
+DEFAULT_MODEL = "fast"
 
 
 class DownloadError(Exception):

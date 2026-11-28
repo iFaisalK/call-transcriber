@@ -12,6 +12,7 @@ dependencies = [
     "av>=15,<19",  # PyAV 19 removed an argument faster-whisper 1.2.1 passes
     "PySide6-Essentials>=6.8",
     "truststore>=0.9",
+    "reportlab>=4.2",  # the combined PDF of all transcripts (BSD licence)
 ]
 
 [project.optional-dependencies]

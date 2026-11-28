@@ -165,8 +165,10 @@ class SubprocessTranscriber:
         self._child = child
         self._offline = offline
         self.cpu_threads = cpu_threads
+        self._wanted_threads = cpu_threads
         self._proc = None
         self._conn = None
+        self.busy = False  # a file is in progress (between begin() and its result)
         self._start_child()
 
     def _start_child(self) -> None:
@@ -188,6 +190,11 @@ class SubprocessTranscriber:
             self._kill()
             raise RuntimeError(reply[1])
 
+    def set_cpu_threads(self, threads: int) -> None:
+        """Use this many CPU cores from the next file on: the engine is reloaded then, so a
+        file in progress is never disturbed."""
+        self._wanted_threads = threads
+
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.is_alive()
 
@@ -202,7 +209,10 @@ class SubprocessTranscriber:
 
     def close(self) -> None:
         """End the engine. When idle it exits by itself once the pipe closes (cleanly releasing
-        its resources); it is only killed if it does not."""
+        its resources); it is only killed if it does not, or if it is in the middle of a file."""
+        if self.busy:
+            self.cancel()
+            return
         proc, conn = self._proc, self._conn
         self._proc = self._conn = None
         if conn is not None:
@@ -213,23 +223,51 @@ class SubprocessTranscriber:
                 proc.kill()
                 proc.join(5)
 
+    # --- one file at a time, waiting for it ---------------------------------------------------------
+
     def transcribe(self, path: Path, should_stop: Callable[[], bool]) -> TranscriptionResult:
         if should_stop():
             raise StopRequested()
+        self.begin(path)
+        while True:
+            result = self.poll(POLL_SECONDS)
+            if result is not None:
+                return result
+            if should_stop():
+                self.cancel()
+                raise StopRequested()
+
+    # --- start a file and check back later (several engines side by side) -----------------------------
+
+    def begin(self, path: Path) -> None:
+        """Start transcribing `path` and return at once; poll() gives the result."""
+        if self._wanted_threads != self.cpu_threads:
+            self.close()
+            self.cpu_threads = self._wanted_threads
         if not self.is_alive():
-            self._start_child()  # after a crash on the previous file
+            self._start_child()  # first file, first after a core change, or after a crash
         try:
             self._conn.send(str(path))
-            while not self._conn.poll(POLL_SECONDS):
-                if should_stop():
-                    self._kill()
-                    raise StopRequested()
-                if not self._proc.is_alive() and not self._conn.poll(0):
-                    raise EOFError
-            reply = self._conn.recv()
-        except (EOFError, BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, OSError):
             self._kill()
             raise RecordingError(CRASHED) from None
+        self.busy = True
+
+    def poll(self, timeout: float = 0) -> TranscriptionResult | None:
+        """The result once the file is done, else None. Raises what transcribe() would."""
+        if not self.busy:
+            return None
+        try:
+            if not self._conn.poll(timeout):
+                if not self._proc.is_alive() and not self._conn.poll(0):
+                    raise EOFError
+                return None
+            reply = self._conn.recv()
+        except (EOFError, BrokenPipeError, ConnectionResetError):
+            self.busy = False
+            self._kill()
+            raise RecordingError(CRASHED) from None
+        self.busy = False
         kind = reply[0]
         if kind == "ok":
             return TranscriptionResult(reply[1], [Segment(*s) for s in reply[2]])
@@ -240,3 +278,8 @@ class SubprocessTranscriber:
         if kind == "oserror":
             raise _OS_ERRORS.get(reply[3], OSError)(reply[1], reply[2])
         raise RuntimeError(reply[1])
+
+    def cancel(self) -> None:
+        """Abandon the file in progress at once (the engine is ended; the next begin() restarts it)."""
+        self.busy = False
+        self._kill()

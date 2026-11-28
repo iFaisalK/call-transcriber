@@ -7,7 +7,15 @@ from call_transcriber.core.transcript import Segment
 class FakeTranscriber:
     model_name = "fake.en"
 
+    def __init__(self, cpu_threads=4):
+        self.cpu_threads = cpu_threads
+        self.threads_used = []
+
+    def set_cpu_threads(self, n):
+        self.cpu_threads = n
+
     def transcribe(self, path, should_stop):
+        self.threads_used.append(self.cpu_threads)
         return TranscriptionResult(3.0, [Segment(0, 1, f"Words from {Path(path).name}.")])
 
 
@@ -47,5 +55,7 @@ def write_model(folder: Path, spec: ModelSpec) -> Path:
 
 def make_bundled_models(root: Path) -> Path:
     """A folder that looks like the app's bundled models."""
-    write_model(root / "bundled" / TINY_MODELS["standard"].model_name, TINY_MODELS["standard"])
+    for spec in TINY_MODELS.values():
+        if spec.bundled:
+            write_model(root / "bundled" / spec.model_name, spec)
     return root / "bundled"

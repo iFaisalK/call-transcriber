@@ -1,7 +1,10 @@
-"""The worker: catch up on the recordings folder, then keep polling it, one file at a time.
+"""The worker: catch up on the recordings folder, then keep polling it.
 
-Runs in its own thread so the window stays responsive. The GUI only calls start(), stop(),
-reads `status` and `failures()`, and listens to `on_status`.
+Runs in its own thread so the window stays responsive. Several recordings can be transcribed at
+once, each by its own engine process; this one thread hands out the work and does all the
+bookkeeping (saving, the Failed list, counts), so none of that is ever shared between threads.
+The GUI only calls start(), stop(), set_parallel(), reads `status` and `failures()`, and listens
+to `on_status`.
 """
 
 from __future__ import annotations
@@ -16,7 +19,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from .combined import CombinedTranscripts
 from .engine import RecordingError, StopRequested
+from .eta import TimeLeftEstimator
 from .failures import Failure, FailureStore
 from .readiness import READY, SETTLE_SECONDS, UNREADABLE, ReadinessChecker, can_open_for_reading
 from .scanner import ListingCache, Recording, scan_recordings, transcript_status
@@ -26,6 +31,7 @@ from .transcript import TranscriptExists, cleanup_partial_files, format_transcri
 log = logging.getLogger(__name__)
 
 SCAN_INTERVAL = 30.0
+BUSY_POLL = 0.05  # how often to check on engines that are working
 READ_ATTEMPTS = 3  # a file that cannot be read this many times running is listed as failed
 
 RECORDINGS_UNREACHABLE = "Cannot reach the recordings folder. Will keep trying."
@@ -43,6 +49,59 @@ class Status:
     done_today: int
     failed: int
     message: str | None  # a problem staff should know about, or None
+    seconds_left: float | None = None  # estimated time to finish the queue, None until known
+    others: int = 0  # recordings being transcribed besides `current`
+
+
+@dataclass
+class _Slot:
+    """One engine and the recording it is working on (if any)."""
+    engine: object
+    rec: Recording | None = None
+    target: Path | None = None
+    started: float = 0.0
+
+
+class _InlineEngine:
+    """Gives a transcriber that only has transcribe() (tests, the in-process engine) the
+    begin/poll/cancel interface; the work happens inside begin()."""
+
+    def __init__(self, transcriber, should_stop: Callable[[], bool]):
+        self._t = transcriber
+        self._should_stop = should_stop
+        self._outcome = None
+        self.busy = False
+
+    @property
+    def model_name(self) -> str:
+        return self._t.model_name
+
+    def set_cpu_threads(self, threads: int) -> None:
+        if hasattr(self._t, "set_cpu_threads"):
+            self._t.set_cpu_threads(threads)
+
+    def begin(self, path: Path) -> None:
+        self.busy = True
+        try:
+            self._outcome = (self._t.transcribe(path, self._should_stop), None)
+        except Exception as exc:
+            self._outcome = (None, exc)
+
+    def poll(self, timeout: float = 0):
+        if not self.busy:
+            return None
+        self.busy = False
+        (result, exc), self._outcome = self._outcome, None
+        if exc is not None:
+            raise exc
+        return result
+
+    def cancel(self) -> None:
+        self.busy = False
+
+    def close(self) -> None:
+        if hasattr(self._t, "close"):
+            self._t.close()
 
 
 @dataclass
@@ -87,6 +146,8 @@ class Service:
         on_status: Callable[[Status], None] | None = None,
         idle_wait: float = 1.0,
         can_open: Callable[[str], bool] = can_open_for_reading,
+        workers: int = 1,
+        eta: TimeLeftEstimator | None = None,
     ):
         self._rec = Path(recordings_root)
         self._out = Path(transcripts_root)
@@ -105,9 +166,9 @@ class Service:
         self._emit_lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._transcriber = None
+        self._slots: list[_Slot] = []
+        self._wanted_workers = max(1, workers)
         self._pending: list[Recording] = []
-        self._current: str | None = None
         self._state = "stopped"
         self._start_problem: str | None = None
         self._scan_problem: str | None = None
@@ -115,24 +176,43 @@ class Service:
         self._worker_problem: str | None = None
         self._next_scan_at: float | None = None
         self._output_retry_at: float | None = None
-        self._unsaved: _Unsaved | None = None
+        self._unsaved: dict[str, _Unsaved] = {}
         self._read_errors: dict[str, int] = {}
         self._awake = False
         self._last_emitted: Status | None = None
+        self._eta = eta or TimeLeftEstimator()
+        self._wanted_threads: int | None = None
+        self._combined = CombinedTranscripts(self._out, clock=clock)
 
     # --- what the GUI sees ---------------------------------------------------------------
 
     @property
     def status(self) -> Status:
         with self._lock:
-            waiting = len(self._pending) - (1 if self._current else 0)
+            working = sorted((s for s in self._slots if s.rec is not None), key=lambda s: s.started)
+            waiting = len(self._pending) - len(working)
             message = (self._start_problem or self._scan_problem or self._output_problem
                        or self._worker_problem)
-            return Status(self._state, self._current, max(waiting, 0), self._counter.value,
-                          len(self._failures), message)
+            seconds_left = self._eta.estimate((r.path.suffix, r.size) for r in self._pending)
+            if seconds_left:
+                seconds_left /= self._wanted_workers  # that many recordings at a time
+            return Status(self._state, working[0].rec.rel if working else None, max(waiting, 0),
+                          self._counter.value, len(self._failures), message, seconds_left,
+                          max(len(working) - 1, 0))
 
     def failures(self) -> list[Failure]:
         return self._failures.all()
+
+    def set_cpu_threads(self, threads: int) -> None:
+        """Use this many CPU cores per recording from each engine's next recording on (any in
+        progress carry on)."""
+        self._wanted_threads = threads
+
+    def set_parallel(self, workers: int, threads: int) -> None:
+        """Transcribe up to `workers` recordings at once with `threads` cores each. Takes effect
+        between recordings: nothing in progress is interrupted."""
+        self._wanted_threads = threads
+        self._wanted_workers = max(1, workers)
 
     # --- Start and Stop ----------------------------------------------------------------------
 
@@ -180,16 +260,9 @@ class Service:
                     self._emit()
                     worked = False
                 if not worked:
-                    self._stop_event.wait(self._idle_wait)
+                    self._stop_event.wait(BUSY_POLL if self._busy() else self._idle_wait)
         finally:
-            transcriber, self._transcriber = self._transcriber, None
-            if hasattr(transcriber, "close"):
-                try:
-                    transcriber.close()  # ends the engine process, if any
-                except Exception:
-                    log.exception("Could not close the transcription engine")
-            with self._lock:
-                self._current = None
+            self._close_engines()
             self._set_awake(False)
             self._set_state("stopped")
             log.info("Stopped")
@@ -206,23 +279,29 @@ class Service:
                 log.info("Removed %d unfinished transcript file(s) left from last time", removed)
         except OSError as exc:
             log.warning("Transcripts folder not available at start: %s", exc)
-        self._transcriber = self._factory()
+        self._slots = [_Slot(self._make_engine())]  # the first engine now, so a bad model shows at once
 
     def step(self) -> bool:
-        """Scan if one is due, then transcribe at most one ready recording. True if it did one."""
+        """Scan if one is due, collect finished recordings and give idle engines new ones.
+        True if anything was started or finished."""
         now = self._clock()
         if self._next_scan_at is None or now >= self._next_scan_at:
             self._next_scan_at = now + self._scan_interval
             self._scan()
         self._set_awake(bool(self._pending))  # before transcribing, which can take minutes
-        worked = False
+        worked = self._collect()
         if self._output_retry_at is None or now >= self._output_retry_at:
-            recording = self._next_ready()
-            if recording is not None:
-                self._process(recording)
+            if self._dispatch():
                 worked = True
+                self._collect()  # an inline engine has already finished
+        self._retire_surplus_engines()
         self._set_awake(bool(self._pending))
         self._emit()
+        if self._combined.pdf_due(idle=not worked and not self._busy()):
+            try:
+                self._combined.write_pdf(self._stop_event.is_set)
+            except Exception:
+                log.exception("Could not update the combined PDF")
         return worked
 
     def _scan(self) -> None:
@@ -247,11 +326,14 @@ class Service:
 
         listing = ListingCache()
         pending: list[Recording] = []
+        done: list[tuple[str, Path]] = []
         seen: set[str] = set()
         for r in recordings:
             key = str(r.path)
             seen.add(key)
-            if transcript_status(self._rec, self._out, r, exists=listing.exists).done:
+            status = transcript_status(self._rec, self._out, r, exists=listing.exists)
+            if status.done:
+                done.append((r.rel, status.target))
                 self._readiness.forget(key)
                 self._failures.remove(key)  # e.g. transcribed by hand after failing here
                 continue
@@ -264,11 +346,18 @@ class Service:
             self._failures.prune(keep=lambda path: path in seen or os.path.exists(path))
         with self._lock:
             self._pending = pending
+        try:
+            added = self._combined.sync(done, self._stop_event.is_set)
+            if added:
+                log.info("Added %d transcript(s) to %s", added, self._combined.txt.name)
+        except Exception:
+            log.exception("Could not update the combined transcripts file")
 
     def _next_ready(self) -> Recording | None:
+        in_progress = {str(s.rec.path) for s in self._slots if s.rec is not None}
         for r in list(self._pending):
             key = str(r.path)
-            if self._readiness.too_soon(key):
+            if key in in_progress or self._readiness.too_soon(key):
                 continue
             try:
                 st = os.stat(r.path)
@@ -285,93 +374,168 @@ class Service:
                 self._fail(current, UNREADABLE_REASON)
         return None
 
-    def _process(self, rec: Recording) -> None:
+    # --- engines ---------------------------------------------------------------------------------
+
+    def _make_engine(self):
+        transcriber = self._factory()
+        return transcriber if hasattr(transcriber, "begin") else _InlineEngine(transcriber, self._stop_event.is_set)
+
+    def _busy(self) -> bool:
+        return any(s.rec is not None for s in self._slots)
+
+    def _idle_slot(self) -> _Slot | None:
+        for slot in self._slots[:self._wanted_workers]:
+            if slot.rec is None:
+                return slot
+        if len(self._slots) >= self._wanted_workers:
+            return None
+        try:
+            slot = _Slot(self._make_engine())
+        except Exception as exc:  # e.g. not enough memory for another engine: carry on with fewer
+            log.warning("Could not start another transcription engine (%s); using %d", exc, len(self._slots))
+            self._wanted_workers = max(1, len(self._slots))
+            return None
+        self._slots.append(slot)
+        return slot
+
+    def _retire_surplus_engines(self) -> None:
+        keep = []
+        for index, slot in enumerate(self._slots):
+            if index >= self._wanted_workers and slot.rec is None:
+                _close(slot.engine)
+            else:
+                keep.append(slot)
+        with self._lock:
+            self._slots = keep
+
+    def _close_engines(self) -> None:
+        for slot in self._slots:
+            if slot.rec is not None:
+                log.info("Stopped during %s; it will be redone on the next Start", slot.rec.rel)
+                try:
+                    slot.engine.cancel()
+                except Exception:
+                    log.exception("Could not end the transcription engine")
+            _close(slot.engine)
+        with self._lock:
+            self._slots = []
+
+    # --- one recording: start, then finish ----------------------------------------------------------
+
+    def _dispatch(self) -> bool:
+        """Give each idle engine a ready recording. True if any recording was dealt with."""
+        worked = False
+        while not self._stop_event.is_set():
+            if self._output_retry_at is not None and self._clock() < self._output_retry_at:
+                break  # the transcripts folder cannot be written just now
+            slot = self._idle_slot()
+            if slot is None:
+                break
+            rec = self._next_ready()
+            if rec is None:
+                break
+            worked = True
+            self._start(slot, rec)
+        return worked
+
+    def _start(self, slot: _Slot, rec: Recording) -> None:
         status = transcript_status(self._rec, self._out, rec)
         if status.done:
             self._drop(rec)
             return
-        unsaved = self._unsaved
-        if unsaved and (unsaved.path, unsaved.size, unsaved.mtime_ns) == (rec.path, rec.size, rec.mtime_ns):
-            target, text = unsaved.target, unsaved.text  # finished earlier; only saving failed
-        else:
-            self._unsaved = None
-            transcribed = self._transcribe(rec)
-            if transcribed is None:
-                return
-            target, text = status.target, transcribed
-        self._save(rec, target, text)
-
-    def _transcribe(self, rec: Recording) -> str | None:
-        """The transcript text, or None if the file was abandoned, failed or must wait."""
         key = str(rec.path)
+        unsaved = self._unsaved.pop(key, None)
+        if unsaved and (unsaved.size, unsaved.mtime_ns) == (rec.size, rec.mtime_ns):
+            self._save(rec, unsaved.target, unsaved.text)  # finished earlier; only saving failed
+            return
         with self._lock:
-            self._current = rec.rel
+            slot.rec, slot.target, slot.started = rec, status.target, self._clock()
         self._emit()
         log.info("Transcribing %s", rec.rel)
-        started = time.monotonic()
+        wanted = self._wanted_threads
+        if wanted is not None and hasattr(slot.engine, "set_cpu_threads"):
+            slot.engine.set_cpu_threads(wanted)
         try:
-            result = self._transcriber.transcribe(rec.path, self._stop_event.is_set)
-        except StopRequested:
-            log.info("Stopped during %s; it will be redone on the next Start", rec.rel)
-            return None
-        except RecordingError as exc:
-            self._fail(rec, str(exc))
-            return None
-        except FileNotFoundError:
-            log.info("%s disappeared before it was transcribed", rec.rel)
-            self._drop(rec)
-            return None
-        except OSError as exc:
-            attempts = self._read_errors.get(key, 0) + 1
-            self._read_errors[key] = attempts
-            if attempts >= READ_ATTEMPTS and self._unchanged(rec):
-                self._fail(rec, f"Cannot read the file: {exc.strerror or exc}")
-            else:
-                log.warning("Could not read %s (%s); will try again", rec.rel, exc)
-                self._readiness.forget(key)  # wait for it to settle again
-            return None
+            slot.engine.begin(rec.path)
         except Exception as exc:
-            log.exception("Unexpected error transcribing %s", rec.rel)
-            self._fail(rec, f"Transcription error: {exc}")
-            return None
-        finally:
-            with self._lock:
-                self._current = None
+            self._finish(slot, None, exc)
+
+    def _collect(self) -> bool:
+        """Finish every recording whose engine is done. True if any were."""
+        finished = False
+        for slot in list(self._slots):
+            if slot.rec is None:
+                continue
+            try:
+                result = slot.engine.poll()
+            except Exception as exc:
+                self._finish(slot, None, exc)
+                finished = True
+                continue
+            if result is not None:
+                self._finish(slot, result, None)
+                finished = True
+        return finished
+
+    def _finish(self, slot: _Slot, result, exc: Exception | None) -> None:
+        rec, target, started = slot.rec, slot.target, slot.started
+        with self._lock:
+            slot.rec = slot.target = None
+        key = str(rec.path)
+        if exc is not None:
+            if isinstance(exc, StopRequested):
+                log.info("Stopped during %s; it will be redone on the next Start", rec.rel)
+            elif isinstance(exc, RecordingError):
+                self._fail(rec, str(exc))
+            elif isinstance(exc, FileNotFoundError):
+                log.info("%s disappeared before it was transcribed", rec.rel)
+                self._drop(rec)
+            elif isinstance(exc, OSError):
+                attempts = self._read_errors.get(key, 0) + 1
+                self._read_errors[key] = attempts
+                if attempts >= READ_ATTEMPTS and self._unchanged(rec):
+                    self._fail(rec, f"Cannot read the file: {exc.strerror or exc}")
+                else:
+                    log.warning("Could not read %s (%s); will try again", rec.rel, exc)
+                    self._readiness.forget(key)  # wait for it to settle again
+            else:
+                log.error("Unexpected error transcribing %s", rec.rel, exc_info=exc)
+                self._fail(rec, f"Transcription error: {exc}")
+            return
         self._read_errors.pop(key, None)
         if not self._unchanged(rec):
             log.info("%s changed while it was being transcribed; it will be done again", rec.rel)
             self._readiness.forget(key)
-            return None
-        log.info("Transcribed %s: %.0f s of audio in %.1f s", rec.rel, result.duration,
-                 time.monotonic() - started)
-        return format_transcript(rec.rel, result.duration, self._now(),
-                                 self._transcriber.model_name, result.segments)
+            return
+        took = self._clock() - started
+        self._eta.record(rec.path.suffix, rec.size, took)
+        log.info("Transcribed %s: %.0f s of audio in %.1f s", rec.rel, result.duration, took)
+        text = format_transcript(rec.rel, result.duration, self._now(), slot.engine.model_name, result.segments)
+        self._save(rec, target, text)
 
     def _save(self, rec: Recording, target: Path, text: str) -> None:
         try:
             write_transcript_atomically(target, text)
         except TranscriptExists:
             log.info("A transcript for %s appeared meanwhile; keeping it", rec.rel)
-            self._unsaved = None
             self._drop(rec)
             return
         except OSError as exc:
             reason = _save_problem_for_this_file(exc, target)
             if reason:
-                self._unsaved = None
                 self._fail(rec, reason)
                 return
             log.warning("Cannot write %s: %s; will try again", target, exc)
-            self._unsaved = _Unsaved(rec.path, rec.size, rec.mtime_ns, target, text)
+            self._unsaved[str(rec.path)] = _Unsaved(rec.path, rec.size, rec.mtime_ns, target, text)
             self._output_problem = TRANSCRIPTS_UNWRITABLE
             self._output_retry_at = self._clock() + self._scan_interval
             return
-        self._unsaved = None
         self._output_problem = None
         self._output_retry_at = None
         self._failures.remove(str(rec.path))
         self._counter.increment()
         self._drop(rec)
+        self._combined.add(rec.rel, text)
 
     # --- helpers ---------------------------------------------------------------------------------
 
@@ -427,3 +591,11 @@ class Service:
                 self._on_status(status)
             except Exception:
                 log.exception("Status listener failed")
+
+
+def _close(engine) -> None:
+    try:
+        if hasattr(engine, "close"):
+            engine.close()  # ends the engine process, if any
+    except Exception:
+        log.exception("Could not close the transcription engine")

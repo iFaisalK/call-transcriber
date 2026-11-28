@@ -10,6 +10,8 @@ av==18.1.1
     # via
     #   call-transcriber (pyproject.toml)
     #   faster-whisper
+charset-normalizer==3.5.3
+    # via reportlab
 click==8.5.1
     # via huggingface-hub
 colorama==0.4.6 ; sys_platform == 'win32'
@@ -63,6 +65,8 @@ packaging==26.4
     #   pytest
 pefile==2024.8.26 ; sys_platform == 'win32'
     # via pyinstaller
+pillow==13.0.0
+    # via reportlab
 pluggy==1.7.0
     # via pytest
 protobuf==7.36.2
@@ -83,6 +87,8 @@ pyyaml==6.0.4
     # via
     #   ctranslate2
     #   huggingface-hub
+reportlab==5.1.2
+    # via call-transcriber (pyproject.toml)
 setuptools==84.2.1
     # via pyinstaller
 shiboken6==6.12.0

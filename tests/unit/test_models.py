@@ -4,6 +4,7 @@ import io
 import pytest
 
 from call_transcriber.core.models import (
+    DEFAULT_MODEL,
     MODELS,
     DownloadCancelled,
     DownloadError,
@@ -64,7 +65,11 @@ def test_catalogue_matches_the_agreed_models():
         "standard": "small.en",
         "best": "large-v3-turbo",
     }
-    assert [k for k, m in MODELS.items() if m.bundled] == ["standard"]
+    assert [k for k, m in MODELS.items() if m.bundled] == ["fast", "standard"]
+
+
+def test_fast_is_the_default():
+    assert DEFAULT_MODEL == "fast"
 
 
 def test_catalogue_pins_revisions_and_checksums_the_weights():
