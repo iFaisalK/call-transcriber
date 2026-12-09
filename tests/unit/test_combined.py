@@ -117,6 +117,84 @@ def test_a_failed_write_is_retried_by_the_next_catch_up(out, monkeypatch):
     assert c.sync([("a.wav", a)]) == 1
 
 
+# --- a redone transcript replaces its entry ----------------------------------------------------
+
+def test_a_redone_transcript_replaces_its_entry_in_place(out):
+    c = CombinedTranscripts(out)
+    for rel in ("a.wav", "b.wav", "c.wav"):
+        c.add(rel, transcript(rel, f"Old words of {rel}."))
+    c.replace("b.wav", transcript("b.wav", "New words of b.wav."))
+    assert "New words" not in combined_text(out)  # gathered, then written in one go
+    assert c.rewrite_due(idle=True)
+    assert c.rewrite() is True
+    text = combined_text(out)
+    assert "Old words of b.wav." not in text
+    assert text.count("Recording: b.wav") == 1
+    assert text.index("Old words of a.wav.") < text.index("New words of b.wav.") < text.index("Old words of c.wav.")
+    assert text.startswith("All transcripts")
+    assert not c.rewrite_due(idle=True)
+    assert list(out.iterdir()) == [out / COMBINED_TXT]  # no temporary file left
+
+
+def test_while_busy_redone_entries_are_written_at_most_every_interval(out):
+    clock = Clock()
+    c = CombinedTranscripts(out, clock=clock, pdf_interval=600)
+    c.add("a.wav", transcript("a.wav"))
+    c.replace("a.wav", transcript("a.wav", "Redone."))
+    assert c.rewrite_due(idle=False)  # the first one at once
+    c.rewrite()
+    c.replace("a.wav", transcript("a.wav", "Redone again."))
+    assert not c.rewrite_due(idle=False)
+    clock.now += 600
+    assert c.rewrite_due(idle=False)
+
+
+def test_rewriting_makes_the_pdf_due(out):
+    c = CombinedTranscripts(out)
+    c.add("a.wav", transcript("a.wav"))
+    c.write_pdf()
+    assert not c.pdf_due(idle=True)
+    c.replace("a.wav", transcript("a.wav", "Redone."))
+    c.rewrite()
+    assert c.pdf_due(idle=True)
+
+
+def test_a_redone_transcript_not_in_the_file_is_added(out):
+    c = CombinedTranscripts(out)
+    c.add("a.wav", transcript("a.wav"))
+    c.replace("b.wav", transcript("b.wav", "Only now."))
+    c.rewrite()
+    assert combined_text(out).count("Recording:") == 2
+    assert "Only now." in combined_text(out)
+
+
+def test_a_failed_rewrite_keeps_the_file_and_tries_again(out, monkeypatch):
+    c = CombinedTranscripts(out)
+    c.add("a.wav", transcript("a.wav", "Old."))
+    c.replace("a.wav", transcript("a.wav", "New."))
+    real_replace = os.replace
+
+    def locked(src, dst):
+        raise PermissionError("open in an editor")
+
+    monkeypatch.setattr(os, "replace", locked)
+    assert c.rewrite() is False
+    assert "Old." in combined_text(out) and not (out / (COMBINED_TXT + ".partial")).exists()
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert c.rewrite() is True
+    assert "New." in combined_text(out) and "Old." not in combined_text(out)
+
+
+def test_nothing_to_rewrite_if_the_combined_file_was_deleted(out):
+    c = CombinedTranscripts(out)
+    c.add("a.wav", transcript("a.wav"))
+    c.replace("a.wav", transcript("a.wav", "New."))
+    (out / COMBINED_TXT).unlink()
+    assert c.rewrite() is False
+    assert not (out / COMBINED_TXT).exists()  # the next scan rebuilds it from the transcripts
+    assert not c.rewrite_due(idle=True)
+
+
 # --- the PDF -------------------------------------------------------------------------------------
 
 def pdf_words(path: Path) -> str:

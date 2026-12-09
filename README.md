@@ -19,8 +19,8 @@ Your IT contact will give you one of these files (for example on a shared drive)
 
 | Computer | File |
 |---|---|
-| Windows | `CallTranscriber-Setup-1.2.0-Windows-x64.exe` |
-| Mac | `CallTranscriber-1.2.0-macOS-AppleSilicon.dmg` |
+| Windows | `CallTranscriber-Setup-1.2.1-Windows-x64.exe` |
+| Mac | `CallTranscriber-1.2.1-macOS-AppleSilicon.dmg` |
 
 Copy it to your Downloads folder.
 
@@ -80,6 +80,7 @@ The window shows:
 |---|---|
 | **Now** | The recording being transcribed. |
 | **Waiting** | Recordings still to do and, while running, roughly how long they will take (for example *23,970 (about 26 hours left)*). The estimate appears after the first few recordings and improves as it goes. |
+| **Redo** | Shown while **Redo transcripts made with older settings** is ticked: how many older transcripts are left to redo, and roughly how long that will take (see below). |
 | **Done today** | Transcripts written today. |
 | **Failed** | Recordings that could not be transcribed. Click **Show** to see each file and the reason. |
 
@@ -119,7 +120,7 @@ inactivity. Closing a laptop lid or choosing Sleep still puts it to sleep.
 Choosing **Best** the first time asks to download it. That download is the only time the app
 uses the internet; afterwards it works offline. Stop the app before changing accuracy or
 folders. Changing accuracy never redoes recordings that already have a transcript: only new
-ones use the new setting.
+ones use the new setting (or tick **Redo transcripts made with older settings**, below).
 
 Measured on an Apple M5 MacBook, a 5-minute call takes about 13 seconds (Fast), 38 seconds
 (Standard) or 99 seconds (Best). Older or Windows computers may be several times slower.
@@ -145,6 +146,33 @@ window says so) and carries on by itself afterwards; recordings that were in pro
 started again. The fastest row is marked and selected: click **Use this**. If you change
 Accuracy, check the speed again.
 
+### Redo transcripts made with older settings
+
+Version 1.2.1 transcribes the customer's side of a phone call much better than earlier versions.
+On a call checked against a reviewer's corrections, earlier versions left out names, addresses
+and short answers from the customer, because they treated the customer's voice on the phone line
+as silence; they also sometimes wrote words that were never said, such as "Thank you. Thank you."
+after a call had ended.
+
+Tick **Redo transcripts made with older settings** to have the app transcribe those recordings
+again, with the accuracy chosen above:
+
+- New recordings always come first. Older transcripts are only redone when there is nothing new
+  to do, oldest first, so it can run for hours in the background (on an Apple M5, about 6 to 8
+  hours for 24,000 calls with Fast).
+- Each transcript is replaced only once its new version is complete. If a recording cannot be
+  redone (for example it has since been damaged or deleted), its earlier transcript is kept.
+- **Redo** in the window shows how many are left. To know which transcripts are older, the app
+  reads the top of each one, a couple of thousand per check, so on a network drive with many
+  transcripts the number can take a few minutes to settle.
+- Transcripts typed or edited by hand (without the app's first line) are never touched.
+- In **All transcripts**, a redone call replaces its earlier entry instead of appearing twice.
+  Those changes are written when the app has nothing left to do, every 10 minutes while it is
+  busy, and when it stops.
+- Redone transcripts count towards **Done today**.
+
+Untick it at any time: a recording being redone at that moment is still finished.
+
 ### What a transcript looks like
 
 One `.txt` file per recording, with the same name, in the same subfolder layout under the
@@ -155,6 +183,7 @@ Recording: Team A/call-0412.wav
 Length: 05:00
 Transcribed: 2026-11-28 09:31:12
 Model: base.en
+App version: 1.2.1
 
 [00:00] Good afternoon, you are through to Northfield Home Insurance.
 [00:06] Can I start by taking your policy number please?
@@ -218,8 +247,12 @@ Your transcripts are never deleted.
 ### How it is built
 
 - Python 3.12, [faster-whisper](https://github.com/SYSTRAN/faster-whisper) 1.2.1 on CPU
-  (`compute_type="int8"`, `language="en"`, `beam_size=5`, `vad_filter=True`; each engine's
-  `cpu_threads` comes from the split described below).
+  (`compute_type="int8"`, `language="en"`, `beam_size=5`, `vad_filter=True` with
+  `vad_parameters={"threshold": 0.1}`, `condition_on_previous_text=False`; each engine's
+  `cpu_threads` comes from the split described below). The voice detector's default threshold
+  (0.5) removed much of the customer's side of 8 kHz phone calls as silence, and carrying each
+  sentence into the next fed invented loops; both were measured on real calls against a
+  reviewer's corrections (see the comment on `WHISPER_SETTINGS` in `core/engine.py`).
   The engine runs in a child process, loaded once per Start; Stop and Quit end that process, so
   they take effect at once even in the middle of a long call, and a crash inside the audio
   decoder only fails that one file.
@@ -241,6 +274,14 @@ Your transcripts are never deleted.
   backfilled from existing transcripts on each scan) and `All transcripts.pdf` (ReportLab,
   remade when idle or every 10 minutes, written to a temporary file then renamed). A recording
   whose transcript would take the combined file's name uses the alternate name instead.
+- `src/call_transcriber/core/redo.py`: which transcripts were made with older settings. Each
+  transcript's header has `App version:`; anything older than `SETTINGS_SINCE` (in `engine.py`),
+  or without that line, counts as older. Change `SETTINGS_SINCE` to the new version whenever
+  `WHISPER_SETTINGS` change in a way worth redoing transcripts for. Headers are read at most
+  `BUDGET` per scan and remembered. With redo on, `service.py` gives an engine an older
+  transcript only when no new recording is ready, replaces the transcript in one step
+  (`replace_transcript_atomically`), and `combined.py` swaps its entry in `All transcripts.txt`
+  in batches.
 - `src/call_transcriber/core/eta.py`: the time-left estimate. It divides the recent processing
   time by the recent bytes, per file type, and multiplies that by the bytes still waiting (file
   sizes come from the scan, so no file is opened to estimate).
@@ -350,5 +391,7 @@ to the sources listed in `licenses/MODELS-AND-FFMPEG.txt`.
 
 Out of scope: speaker labels, splitting stereo channels, keyword checks, redaction, several
 computers on one folder, auto-update, code signing, GPU, languages other than English.
-Accuracy was checked only on synthetic speech; real calls should be spot-checked before
-relying on the output.
+Accuracy was checked on synthetic speech, on one real call against a reviewer's corrections and
+on 20 real calls without a reference. Names, places and spelled-out letters on 8 kHz phone lines
+are still often wrong (for example "Raymondville" or "V as in Victor"): real calls should be
+spot-checked before relying on the output.

@@ -5,6 +5,10 @@ They sit at the top of the transcripts folder. The text file grows as each trans
 the text file when the queue is idle, and at most every PDF_INTERVAL seconds while busy:
 remaking a PDF of thousands of calls after every single call would slow the real work down.
 The PDF is written to a temporary file and renamed, so a reader never sees half of one.
+
+A redone transcript replaces its entry where it is. Rewriting the whole text file for each one
+would be slow with thousands of calls, so redone transcripts are gathered and written in one go,
+on the same timetable as the PDF (and when the worker stops).
 """
 
 from __future__ import annotations
@@ -48,6 +52,9 @@ class CombinedTranscripts:
         self._last_pdf_at: float | None = None
         self._retry_at: float | None = None
         self._pdf_stale = self._pdf_out_of_date()
+        self._replacements: dict[str, str] = {}  # recording (casefolded) -> redone transcript
+        self._last_rewrite_at: float | None = None
+        self._rewrite_retry_at: float | None = None
 
     # --- the text file ---------------------------------------------------------------------------
 
@@ -116,6 +123,65 @@ class CombinedTranscripts:
         self._included |= seen
         self._pdf_stale = True
         return len(fresh)
+
+    # --- redone transcripts ---------------------------------------------------------------------
+
+    def replace(self, rel: str, text: str) -> None:
+        """A transcript was redone: its entry is replaced at the next rewrite()."""
+        self._replacements[rel.casefold()] = text
+
+    def rewrite_due(self, idle: bool) -> bool:
+        if not self._replacements:
+            return False
+        now = self._clock()
+        if self._rewrite_retry_at is not None and now < self._rewrite_retry_at:
+            return False
+        if idle or self._last_rewrite_at is None:
+            return True
+        return now - self._last_rewrite_at >= self._interval
+
+    def rewrite(self) -> bool:
+        """Put every redone transcript in place of its old entry. False if there was nothing to
+        do, or it failed (then the file is unchanged and it is tried again after the interval)."""
+        if not self._replacements:
+            return False
+        try:
+            with open(self.txt, encoding="utf-8", errors="replace") as handle:
+                content = handle.read()
+        except FileNotFoundError:
+            self._replacements.clear()  # the next scan rebuilds it from the transcripts themselves
+            return False
+        except OSError as exc:
+            return self._rewrite_failed(exc)
+        pending = dict(self._replacements)
+        parts = content.split(DIVIDER + "\n")
+        for index in range(1, len(parts)):
+            first = parts[index].split("\n", 1)[0]
+            key = first[len(_OWNER):].casefold() if first.startswith(_OWNER) else None
+            if key in pending:
+                parts[index] = f"{pending.pop(key).rstrip()}\n\n"
+        new = (DIVIDER + "\n").join(parts)
+        new += "".join(f"{DIVIDER}\n{text.rstrip()}\n\n" for text in pending.values())  # not there yet
+        temp = self._root / (COMBINED_TXT + ".partial")
+        try:
+            with open(temp, "w", encoding="utf-8") as handle:
+                handle.write(new)
+            os.replace(temp, self.txt)
+        except OSError as exc:  # e.g. open in an editor that locks it (Windows)
+            _remove(temp)
+            return self._rewrite_failed(exc)
+        if self._included is not None:
+            self._included |= set(pending)
+        self._replacements.clear()
+        self._rewrite_retry_at = None
+        self._last_rewrite_at = self._clock()
+        self._pdf_stale = True
+        return True
+
+    def _rewrite_failed(self, exc: OSError) -> bool:
+        log.warning("Cannot update %s with redone transcripts: %s; will try again later", self.txt, exc)
+        self._rewrite_retry_at = self._clock() + self._interval
+        return False
 
     # --- the PDF ---------------------------------------------------------------------------------
 

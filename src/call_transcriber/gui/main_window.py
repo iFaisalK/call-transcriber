@@ -62,6 +62,20 @@ def waiting_text(status: Status) -> str:
     return f"{count} ({format_time_left(status.seconds_left)} left)"
 
 
+def redo_text(status: Status) -> str:
+    """'18,618 left (about 9 hours)' for the Redo row (shown while redo is ticked)."""
+    left = status.redo_left or 0
+    if status.redo_counting:
+        return f"{left:,} found so far, still looking" if left else "Looking for older transcripts…"
+    if left == 0:
+        return "None left"
+    if status.state != "running":
+        return f"{left:,} left"
+    if status.redo_seconds_left is None:
+        return f"{left:,} left (working out the time left)"
+    return f"{left:,} left ({format_time_left(status.redo_seconds_left)})"
+
+
 def _size(n: int) -> str:
     return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
 
@@ -396,8 +410,10 @@ class MainWindow(QWidget):
         counts.setColumnStretch(2, 1)
         self.now_value = self._count_row(counts, 0, "Now")
         self.waiting_value = self._count_row(counts, 1, "Waiting")
-        self.done_value = self._count_row(counts, 2, "Done today")
-        self.failed_value = self._count_row(counts, 3, "Failed")
+        self.redo_value = self._count_row(counts, 2, "Redo")
+        self.redo_label = counts.itemAtPosition(2, 0).widget()
+        self.done_value = self._count_row(counts, 3, "Done today")
+        self.failed_value = self._count_row(counts, 4, "Failed")
         self.now_value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.show_failed_button = QPushButton("Show")
         self.show_failed_button.clicked.connect(self._show_failed)
@@ -406,7 +422,7 @@ class MainWindow(QWidget):
         failed_cell.addSpacing(8)
         failed_cell.addWidget(self.show_failed_button)
         failed_cell.addStretch(1)
-        counts.addLayout(failed_cell, 3, 1, 1, 2)
+        counts.addLayout(failed_cell, 4, 1, 1, 2)
         outer.addLayout(counts)
 
         self.message_label = QLabel()
@@ -422,6 +438,13 @@ class MainWindow(QWidget):
         self.locked_hint.setStyleSheet("color: palette(placeholder-text);")
         self.locked_hint.hide()
         outer.addWidget(self.locked_hint)
+
+        self.redo_check = QCheckBox("Redo transcripts made with older settings")
+        self.redo_check.setToolTip(
+            "When there is nothing new to do, transcribe again the recordings whose transcripts an "
+            "earlier version made, with the accuracy chosen above. New recordings always come first.")
+        self.redo_check.toggled.connect(self.controller.set_redo_older)
+        outer.addWidget(self.redo_check)
 
         self.autostart_check = QCheckBox("Start automatically when the computer starts")
         self.autostart_check.toggled.connect(self._autostart_toggled)
@@ -457,6 +480,9 @@ class MainWindow(QWidget):
         self.autostart_check.blockSignals(True)
         self.autostart_check.setChecked(s.autostart)
         self.autostart_check.blockSignals(False)
+        self.redo_check.blockSignals(True)
+        self.redo_check.setChecked(s.redo_older)
+        self.redo_check.blockSignals(False)
 
     @staticmethod
     def _show_path(label: QLabel, path: str | None) -> None:
@@ -480,6 +506,10 @@ class MainWindow(QWidget):
         self.status_dot.setStyleSheet(f"color: {_STATE_COLOUR[status.state]};")
         self.now_value.setText(now_text(status))
         self.waiting_value.setText(waiting_text(status))
+        redo_shown = status.redo_left is not None
+        self.redo_value.setText(redo_text(status) if redo_shown else "")
+        self.redo_value.setVisible(redo_shown)
+        self.redo_label.setVisible(redo_shown)
         self.done_value.setText(str(status.done_today))
         self.failed_value.setText(str(status.failed))
         self.show_failed_button.setEnabled(status.failed > 0)

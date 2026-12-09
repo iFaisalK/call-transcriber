@@ -73,3 +73,15 @@ packaging/         PyInstaller spec, Inno Setup script, dmg script, licence coll
   all of them, and Check speed recommends the fastest.
 - All transcripts in one place: `All transcripts.txt` (appended as each transcript is saved) and
   `All transcripts.pdf` (ReportLab, remade when idle and at most every 10 minutes while busy).
+- Whisper settings for 8 kHz phone calls (1.2.1): the voice detector's threshold is 0.1 instead
+  of the default 0.5, and each sentence is not carried into the next
+  (`condition_on_previous_text=False`). A reviewer's corrections of one real call showed the
+  default detector removing the customer's side (names, an address, short answers) as silence,
+  and invented text after the call ended. With the change, Best caught 8 of 14 missed phrases
+  instead of 1 and Fast 7 instead of 0; over 20 other calls the speech removed halved, invented
+  text over silence fell from 18 lines to 5, and it was no slower.
+- Redo transcripts made with older settings (opt-in tick box): transcripts record the app
+  version; older ones are redone only when no new recording is ready, replaced in one step, and
+  a recording that cannot be redone keeps its earlier transcript (it is not listed as failed).
+  Headers are read a couple of thousand per scan so a network share is not flooded, and redone
+  entries in `All transcripts.txt` are swapped in batches on the PDF's timetable and at Stop.

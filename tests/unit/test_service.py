@@ -6,11 +6,13 @@ from pathlib import Path
 
 import pytest
 
+from call_transcriber import __version__
+from call_transcriber.core.combined import COMBINED_TXT
 from call_transcriber.core.engine import RecordingError, StopRequested, TranscriptionResult
 from call_transcriber.core.failures import FailureStore
 from call_transcriber.core.service import Service
 from call_transcriber.core.stats import DailyCounter
-from call_transcriber.core.transcript import Segment
+from call_transcriber.core.transcript import Segment, format_transcript
 
 
 class FakeClock:
@@ -47,7 +49,8 @@ class FakeTranscriber:
 
 
 class Rig:
-    def __init__(self, tmp_path, transcriber=None, scan_interval=30, settle=10):
+    def __init__(self, tmp_path, transcriber=None, scan_interval=30, settle=10, redo=False):
+        self.redo = redo
         self.rec = tmp_path / "rec"
         self.out = tmp_path / "out"
         self.data = tmp_path / "appdata"
@@ -78,6 +81,7 @@ class Rig:
             now=lambda: datetime(2026, 11, 27, 9, 30, 0),
             keep_awake=self.awake.append,
             on_status=self.statuses.append,
+            redo_older=self.redo,
         )
 
     def add(self, rel, mtime=None, data=b"audio"):
@@ -133,6 +137,7 @@ def test_writes_a_mirrored_transcript_with_header_and_segments(rig):
         "Length: 01:05",
         "Transcribed: 2026-11-27 09:30:00",
         "Model: fake.en",
+        f"App version: {__version__}",
         "",
         "[00:00] Words from call 1.wav.",
     ]
@@ -991,3 +996,184 @@ def wait_for(condition, timeout=5.0):
             return True
         time.sleep(0.02)
     return False
+
+
+# --- redoing transcripts made with older settings ------------------------------------------------
+
+def older_transcript(rig, rel, words="Old words."):
+    """A transcript as an app version before the current settings wrote it (no version line)."""
+    text = format_transcript(rel, 30, datetime(2026, 11, 1, 9, 0), "base.en", [Segment(0, 1, words)])
+    text = text.replace(f"App version: {__version__}\n", "")
+    target = rig.out / (Path(rel).with_suffix(".txt"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    return target
+
+
+def current_transcript(rig, rel):
+    target = rig.out / (Path(rel).with_suffix(".txt"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(format_transcript(rel, 30, datetime(2026, 12, 1), "base.en", [Segment(0, 1, "Current.")]),
+                      encoding="utf-8")
+    return target
+
+
+@pytest.fixture
+def redo_rig(tmp_path):
+    r = Rig(tmp_path, redo=True)
+    r.service.prepare()
+    return r
+
+
+def test_with_redo_off_older_transcripts_are_left_alone(rig):
+    rig.add("a.wav", mtime=1_000)
+    target = older_transcript(rig, "a.wav")
+    before = target.read_text(encoding="utf-8")
+    rig.run_until_idle()
+    assert rig.transcriber.calls == []
+    assert target.read_text(encoding="utf-8") == before
+    assert rig.service.status.redo_left is None
+
+
+def test_with_redo_on_only_older_transcripts_are_redone(redo_rig):
+    redo_rig.add("old.wav", mtime=1_000)
+    redo_rig.add("current.wav", mtime=2_000)
+    old = older_transcript(redo_rig, "old.wav")
+    current = current_transcript(redo_rig, "current.wav")
+    kept = current.read_text(encoding="utf-8")
+    redo_rig.run_until_idle()
+    assert redo_rig.transcriber.calls == ["old.wav"]
+    redone = old.read_text(encoding="utf-8")
+    assert "Words from old.wav." in redone and "Old words." not in redone
+    assert f"App version: {__version__}" in redone
+    assert current.read_text(encoding="utf-8") == kept
+    assert list(redo_rig.out.glob("*.partial")) == []
+
+
+def test_a_redone_transcript_is_not_redone_again(redo_rig):
+    redo_rig.add("old.wav", mtime=1_000)
+    older_transcript(redo_rig, "old.wav")
+    redo_rig.run_until_idle()
+    redo_rig.clock.advance(60)
+    redo_rig.run_until_idle()
+    assert redo_rig.transcriber.calls == ["old.wav"]
+
+
+def test_new_recordings_come_before_redoing(redo_rig):
+    redo_rig.add("old1.wav", mtime=1_000)
+    redo_rig.add("old2.wav", mtime=1_001)
+    older_transcript(redo_rig, "old1.wav")
+    older_transcript(redo_rig, "old2.wav")
+    redo_rig.add("new.wav", mtime=2_000)
+    redo_rig.service.step()  # the new one is still settling, so the idle engine redoes one meanwhile
+    assert redo_rig.transcriber.calls == ["old1.wav"]
+    redo_rig.clock.advance(10)  # now the new one is ready: it goes before the next redo
+    redo_rig.service.step()
+    redo_rig.service.step()
+    assert redo_rig.transcriber.calls == ["old1.wav", "new.wav", "old2.wav"]
+
+
+def test_a_recording_that_cannot_be_redone_keeps_its_transcript(tmp_path):
+    rig = Rig(tmp_path, FakeTranscriber(errors={"old.wav": RecordingError("damaged")}), redo=True)
+    rig.service.prepare()
+    rig.add("old.wav", mtime=1_000)
+    target = older_transcript(rig, "old.wav")
+    before = target.read_text(encoding="utf-8")
+    rig.run_until_idle()
+    rig.clock.advance(60)
+    rig.run_until_idle()
+    assert rig.transcriber.calls == ["old.wav"]  # not tried again and again
+    assert target.read_text(encoding="utf-8") == before
+    assert rig.service.failures() == []  # it has a transcript, so it is not listed as failed
+    assert rig.service.status.redo_left == 0
+
+
+def test_a_hand_written_transcript_is_never_redone(redo_rig):
+    redo_rig.add("a.wav", mtime=1_000)
+    (redo_rig.out).mkdir(exist_ok=True)
+    (redo_rig.out / "a.txt").write_text("Typed by hand.\n", encoding="utf-8")
+    redo_rig.run_until_idle()
+    assert redo_rig.transcriber.calls == []
+    assert (redo_rig.out / "a.txt").read_text(encoding="utf-8") == "Typed by hand.\n"
+
+
+def test_redone_transcripts_replace_their_entry_in_the_combined_file(redo_rig):
+    redo_rig.add("a.wav", mtime=1_000)
+    redo_rig.add("b.wav", mtime=2_000)
+    older_transcript(redo_rig, "a.wav", "Old A.")
+    older_transcript(redo_rig, "b.wav", "Old B.")
+    redo_rig.run_until_idle()
+    redo_rig.service.step()  # idle: gathered entries are written
+    text = (redo_rig.out / COMBINED_TXT).read_text(encoding="utf-8")
+    assert "Old A." not in text and "Old B." not in text
+    assert text.count("Recording: a.wav") == 1 and text.count("Recording: b.wav") == 1
+    assert text.index("Words from a.wav.") < text.index("Words from b.wav.")
+
+
+def test_status_counts_what_is_left_to_redo(redo_rig):
+    for i in range(3):
+        redo_rig.add(f"c{i}.wav", mtime=1_000 + i)
+        older_transcript(redo_rig, f"c{i}.wav")
+    redo_rig.service._scan()
+    assert redo_rig.service.status.redo_left == 3
+    assert redo_rig.service.status.waiting == 0
+    redo_rig.run_until_idle()
+    assert redo_rig.service.status.redo_left == 0
+    assert redo_rig.service.status.done_today == 3  # redone transcripts are written today too
+
+
+def test_counting_is_spread_over_scans_for_thousands_of_transcripts(tmp_path):
+    from call_transcriber.core.redo import RedoFinder
+
+    rig = Rig(tmp_path, redo=True)
+    rig.service = Service(rig.rec, rig.out, rig.factory, FailureStore(rig.data / "f.json"),
+                          DailyCounter(rig.data / "s.json"), clock=rig.clock, settle_seconds=10,
+                          redo_older=True, redo_finder=RedoFinder(budget=2))
+    for i in range(3):
+        rig.add(f"c{i}.wav", mtime=1_000 + i)
+        older_transcript(rig, f"c{i}.wav")
+    rig.service._scan()
+    assert (rig.service.status.redo_left, rig.service.status.redo_counting) == (2, True)
+    rig.service._scan()
+    assert (rig.service.status.redo_left, rig.service.status.redo_counting) == (3, False)
+
+
+def test_turning_redo_on_while_running_starts_at_the_next_step(rig):
+    rig.add("old.wav", mtime=1_000)
+    older_transcript(rig, "old.wav")
+    rig.run_until_idle()
+    rig.service.set_redo(True)
+    rig.service.step()
+    assert rig.transcriber.calls == ["old.wav"]
+
+
+def test_turning_redo_off_stops_further_redoing(redo_rig):
+    redo_rig.add("a.wav", mtime=1_000)
+    redo_rig.add("b.wav", mtime=2_000)
+    older_transcript(redo_rig, "a.wav")
+    older_transcript(redo_rig, "b.wav")
+    redo_rig.service.step()
+    assert redo_rig.transcriber.calls == ["a.wav"]  # one engine, one at a time (inline engine)
+    redo_rig.service.set_redo(False)
+    redo_rig.clock.advance(60)
+    redo_rig.run_until_idle()
+    assert redo_rig.transcriber.calls == ["a.wav"]
+    assert redo_rig.service.status.redo_left is None
+
+
+def test_stopping_writes_redone_entries_still_waiting_for_the_combined_file(tmp_path):
+    rig = Rig(tmp_path, redo=True)
+    service = Service(rig.rec, rig.out, rig.factory, FailureStore(rig.data / "f.json"),
+                      DailyCounter(rig.data / "s.json"), scan_interval=0.05, settle_seconds=0,
+                      redo_older=True)
+    rig.add("a.wav", mtime=1_000)
+    older_transcript(rig, "a.wav", "Old A.")
+    service._combined.rewrite_due = lambda idle: False  # as if busy and written recently
+    service.start()
+    try:
+        assert wait_for(lambda: "Words from a.wav." in (rig.out / "a.txt").read_text(encoding="utf-8"))
+        assert wait_for(lambda: "Old A." in (rig.out / COMBINED_TXT).read_text(encoding="utf-8"))
+    finally:
+        assert service.stop(timeout=5)
+    text = (rig.out / COMBINED_TXT).read_text(encoding="utf-8")
+    assert "Words from a.wav." in text and "Old A." not in text

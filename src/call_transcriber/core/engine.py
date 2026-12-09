@@ -15,7 +15,23 @@ from .transcript import Segment
 
 SAMPLE_RATE = 16000  # Whisper's rate; 8 kHz telephony is resampled while decoding
 CPU_THREADS = 4  # measured: 8 threads gave no gain on an M5
-WHISPER_SETTINGS = {"language": "en", "beam_size": 5, "vad_filter": True}
+# Measured on real 8 kHz mono call recordings against a reviewer's corrections:
+# - the voice detector's default threshold (0.5) removed much of the customer's side of the line
+#   (names, addresses, short answers) as if it were silence; 0.1 keeps it;
+# - not carrying each sentence into the next stops invented loops ("Bye. Bye. Bye.") and text
+#   after a call ends.
+# On the sample call Best then caught 8 of 14 missed phrases instead of 1; over 20 other calls the
+# speech removed halved, invented text over silence fell from 18 lines to 5, and it was no slower.
+WHISPER_SETTINGS = {
+    "language": "en",
+    "beam_size": 5,
+    "vad_filter": True,
+    "vad_parameters": {"threshold": 0.1},
+    "condition_on_previous_text": False,
+}
+# The first app version with these settings. Transcripts from earlier versions can be redone
+# (redo.py). Change it whenever WHISPER_SETTINGS change in a way worth redoing transcripts for.
+SETTINGS_SINCE = "1.2.1"
 
 
 class RecordingError(Exception):

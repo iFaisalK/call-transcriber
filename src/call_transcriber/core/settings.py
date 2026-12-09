@@ -40,6 +40,7 @@ class Settings:
     cpu_threads: int | None = None  # CPU cores in all, chosen by staff at any time; None: all of them
     speed_checked_with: str | None = None  # accuracy the last speed check was run with
     speed_results: dict[int, float] = field(default_factory=dict)  # cores -> seconds for a 5-minute call
+    redo_older: bool = False  # redo transcripts made with older settings when there is nothing new
 
     @classmethod
     def load(cls, path: Path) -> "Settings":
@@ -52,7 +53,7 @@ class Settings:
                 setattr(s, name, raw[name])
         if raw.get("accuracy") in MODELS:
             s.accuracy = raw["accuracy"]
-        for name in ("autostart", "was_running"):
+        for name in ("autostart", "was_running", "redo_older"):
             if isinstance(raw.get(name), bool):
                 setattr(s, name, raw[name])
         threads = raw.get("cpu_threads")

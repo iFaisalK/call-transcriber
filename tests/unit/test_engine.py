@@ -41,9 +41,13 @@ def test_returns_the_segments_and_the_audio_length(tmp_path):
 
 
 def test_uses_the_measured_whisper_settings(tmp_path):
+    # Measured on real 8 kHz call recordings: the voice detector's default threshold (0.5) cut
+    # out much of the customer's side of the line, and carrying each sentence into the next fed
+    # invented loops ("Bye. Bye. Bye."). See WHISPER_SETTINGS.
     model = FakeModel()
     Transcriber(model, "small.en", decode=decoder()).transcribe(audio_file(tmp_path), never)
-    assert model.kwargs == {"language": "en", "beam_size": 5, "vad_filter": True}
+    assert model.kwargs == {"language": "en", "beam_size": 5, "vad_filter": True,
+                            "vad_parameters": {"threshold": 0.1}, "condition_on_previous_text": False}
 
 
 def test_an_empty_file_is_a_recording_error(tmp_path):

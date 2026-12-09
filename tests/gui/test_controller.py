@@ -496,3 +496,38 @@ def test_speed_summary_says_when_the_check_used_another_accuracy(env):
     c.settings.accuracy = "best"
     assert c.speed_summary() == ("2 recordings at once, 2 cores each. "
                                  "Speed was checked with Fast. Click Check speed again for Best.")
+
+
+# --- redoing transcripts made with older settings ----------------------------------------------
+
+OLDER_TRANSCRIPT = ("Recording: call.wav\nLength: 00:03\nTranscribed: 2026-11-01 09:00:00\nModel: base.en\n\n"
+                    "[00:00] Old words.\n")
+
+
+def test_redo_choice_is_saved_and_applies_while_running(env):
+    tmp_path, rec, out = env
+    (rec / "call.wav").write_bytes(b"audio")
+    out.mkdir(exist_ok=True)
+    (out / "call.txt").write_text(OLDER_TRANSCRIPT, encoding="utf-8")
+    c = running_controller(tmp_path, rec, out)
+    try:
+        c.set_redo_older(True)
+        assert Settings.load(tmp_path / "appdata" / "settings.json").redo_older is True
+        assert pump_until(lambda: "Words from call.wav." in (out / "call.txt").read_text(encoding="utf-8"))
+        c.set_redo_older(False)
+        assert Settings.load(tmp_path / "appdata" / "settings.json").redo_older is False
+    finally:
+        c.shutdown(timeout=5)
+
+
+def test_redo_choice_is_given_to_the_worker_at_start(env):
+    tmp_path, rec, out = env
+    (rec / "call.wav").write_bytes(b"audio")
+    out.mkdir(exist_ok=True)
+    (out / "call.txt").write_text(OLDER_TRANSCRIPT, encoding="utf-8")
+    c = make_controller(tmp_path, settings=Settings(str(rec), str(out), redo_older=True))
+    try:
+        assert c.start() is None
+        assert pump_until(lambda: "Words from call.wav." in (out / "call.txt").read_text(encoding="utf-8"))
+    finally:
+        c.shutdown(timeout=5)

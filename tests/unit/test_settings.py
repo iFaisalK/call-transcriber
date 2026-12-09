@@ -107,3 +107,17 @@ def test_damaged_speed_results_are_ignored(tmp_path):
     assert Settings.load(f).speed_results == {4: 30.0}
     f.write_text(json.dumps({"speed_results": [1, 2]}), encoding="utf-8")
     assert Settings.load(f).speed_results == {}
+
+
+# --- redoing transcripts made with older settings ----------------------------------------------
+
+def test_redo_is_off_until_staff_tick_it(tmp_path):
+    assert Settings.load(tmp_path / "settings.json").redo_older is False
+
+
+def test_redo_choice_survives_a_restart(tmp_path):
+    f = tmp_path / "settings.json"
+    Settings(redo_older=True).save(f)
+    assert Settings.load(f).redo_older is True
+    f.write_text(json.dumps({"redo_older": "yes"}), encoding="utf-8")
+    assert Settings.load(f).redo_older is False

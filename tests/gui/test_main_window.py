@@ -2,7 +2,8 @@ import pytest
 
 from call_transcriber.core.service import Status
 from call_transcriber.core.speedcheck import SpeedResult
-from call_transcriber.gui.main_window import FailedDialog, MainWindow, SpeedCheckDialog, waiting_text
+from call_transcriber.core.settings import Settings
+from call_transcriber.gui.main_window import FailedDialog, MainWindow, SpeedCheckDialog, redo_text, waiting_text
 from tests.gui.conftest import pump_until
 from tests.gui.test_controller import make_controller
 
@@ -163,3 +164,37 @@ def test_speed_check_dialog_says_transcribing_pauses_when_running(window):
         assert "pause" in SpeedCheckDialog(c, w).intro.text().lower()
     finally:
         c.stop()
+
+
+# --- redoing transcripts made with older settings ----------------------------------------------
+
+def redo_status(left, counting=False, seconds=None, state="running"):
+    return Status(state, None, 0, 0, 0, None, None, 0, left, counting, seconds)
+
+
+def test_redo_line_says_how_many_are_left_and_how_long():
+    assert redo_text(redo_status(18618, seconds=9.2 * 3600)) == "18,618 left (about 9 hours 10 minutes)"
+    assert redo_text(redo_status(12)) == "12 left (working out the time left)"
+    assert redo_text(redo_status(12, state="stopped", seconds=600.0)) == "12 left"
+    assert redo_text(redo_status(0)) == "None left"
+
+
+def test_redo_line_says_when_it_is_still_counting():
+    assert redo_text(redo_status(0, counting=True)) == "Looking for older transcripts…"
+    assert redo_text(redo_status(2000, counting=True)) == "2,000 found so far, still looking"
+
+
+def test_redo_row_shows_only_while_redo_is_ticked(window):
+    w, *_ = window
+    w.show_status(redo_status(None))
+    assert w.redo_value.isHidden() and w.redo_label.isHidden()
+    w.show_status(redo_status(5, seconds=120.0))
+    assert not w.redo_value.isHidden()
+    assert w.redo_value.text() == "5 left (about 2 minutes)"
+
+
+def test_redo_tick_box_saves_the_choice(window, tmp_path):
+    w, c, *_ = window
+    assert not w.redo_check.isChecked()
+    w.redo_check.setChecked(True)
+    assert Settings.load(tmp_path / "appdata" / "settings.json").redo_older is True

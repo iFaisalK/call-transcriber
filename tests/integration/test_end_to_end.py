@@ -73,7 +73,8 @@ def test_transcribes_real_speech_and_lists_the_corrupt_file(tmp_path, model):
         assert word in words(t1), t1
     for word in ["good morning", "cancel", "insurance policy"]:
         assert word in words(t2), t2
-    assert [line[:1] for line in t1.splitlines()[5:]] == ["["] * len(t1.splitlines()[5:])
+    body = t1.split("\n\n", 1)[1].splitlines()  # every line after the header is a timed line
+    assert body and all(line.startswith("[") for line in body), t1
 
     (failure,) = service.failures()
     assert failure.name == "broken.wav"

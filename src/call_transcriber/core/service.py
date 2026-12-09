@@ -3,8 +3,12 @@
 Runs in its own thread so the window stays responsive. Several recordings can be transcribed at
 once, each by its own engine process; this one thread hands out the work and does all the
 bookkeeping (saving, the Failed list, counts), so none of that is ever shared between threads.
-The GUI only calls start(), stop(), set_parallel(), reads `status` and `failures()`, and listens
-to `on_status`.
+The GUI only calls start(), stop(), set_parallel(), set_redo(), reads `status` and `failures()`,
+and listens to `on_status`.
+
+With redo on, an engine that has no new recording to do redoes a transcript made with older
+transcription settings (oldest first). New recordings always come first; a recording that cannot
+be redone keeps its earlier transcript and is not listed as failed.
 """
 
 from __future__ import annotations
@@ -23,10 +27,12 @@ from .combined import CombinedTranscripts
 from .engine import RecordingError, StopRequested
 from .eta import TimeLeftEstimator
 from .failures import Failure, FailureStore
+from .redo import RedoFinder, made_with_older_settings
 from .readiness import READY, SETTLE_SECONDS, UNREADABLE, ReadinessChecker, can_open_for_reading
 from .scanner import ListingCache, Recording, scan_recordings, transcript_status
 from .stats import DailyCounter
-from .transcript import TranscriptExists, cleanup_partial_files, format_transcript, write_transcript_atomically
+from .transcript import (TranscriptExists, cleanup_partial_files, format_transcript,
+                         replace_transcript_atomically, write_transcript_atomically)
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +57,9 @@ class Status:
     message: str | None  # a problem staff should know about, or None
     seconds_left: float | None = None  # estimated time to finish the queue, None until known
     others: int = 0  # recordings being transcribed besides `current`
+    redo_left: int | None = None  # older transcripts still to redo; None while redo is off
+    redo_counting: bool = False  # some transcripts have not been looked at yet
+    redo_seconds_left: float | None = None  # estimated time to redo them
 
 
 @dataclass
@@ -60,6 +69,7 @@ class _Slot:
     rec: Recording | None = None
     target: Path | None = None
     started: float = 0.0
+    redo: bool = False  # replacing a transcript made with older settings
 
 
 class _InlineEngine:
@@ -148,6 +158,8 @@ class Service:
         can_open: Callable[[str], bool] = can_open_for_reading,
         workers: int = 1,
         eta: TimeLeftEstimator | None = None,
+        redo_older: bool = False,
+        redo_finder: RedoFinder | None = None,
     ):
         self._rec = Path(recordings_root)
         self._out = Path(transcripts_root)
@@ -183,6 +195,11 @@ class Service:
         self._eta = eta or TimeLeftEstimator()
         self._wanted_threads: int | None = None
         self._combined = CombinedTranscripts(self._out, clock=clock)
+        self._redo_on = redo_older
+        self._finder = redo_finder or RedoFinder()
+        self._redo: list[tuple[Recording, Path]] = []  # older transcripts to redo, oldest first
+        self._redo_unchecked = 0
+        self._redo_skipped: set[tuple[str, int, int]] = set()  # could not be redone (path, size, mtime)
 
     # --- what the GUI sees ---------------------------------------------------------------
 
@@ -190,15 +207,22 @@ class Service:
     def status(self) -> Status:
         with self._lock:
             working = sorted((s for s in self._slots if s.rec is not None), key=lambda s: s.started)
-            waiting = len(self._pending) - len(working)
+            waiting = len(self._pending) - sum(1 for s in working if not s.redo)
             message = (self._start_problem or self._scan_problem or self._output_problem
                        or self._worker_problem)
             seconds_left = self._eta.estimate((r.path.suffix, r.size) for r in self._pending)
             if seconds_left:
                 seconds_left /= self._wanted_workers  # that many recordings at a time
+            redo_left = redo_seconds = None
+            if self._redo_on:
+                redo_left = len(self._redo)
+                redo_seconds = self._eta.estimate((r.path.suffix, r.size) for r, _ in self._redo)
+                if redo_seconds:
+                    redo_seconds /= self._wanted_workers
             return Status(self._state, working[0].rec.rel if working else None, max(waiting, 0),
                           self._counter.value, len(self._failures), message, seconds_left,
-                          max(len(working) - 1, 0))
+                          max(len(working) - 1, 0), redo_left,
+                          self._redo_on and self._redo_unchecked > 0, redo_seconds)
 
     def failures(self) -> list[Failure]:
         return self._failures.all()
@@ -213,6 +237,16 @@ class Service:
         between recordings: nothing in progress is interrupted."""
         self._wanted_threads = threads
         self._wanted_workers = max(1, workers)
+
+    def set_redo(self, on: bool) -> None:
+        """Redo transcripts made with older settings when there is nothing new (from the next
+        step on). Turning it off lets any redo in progress finish."""
+        self._redo_on = on
+        if on:
+            self._next_scan_at = None  # look for them at once
+        else:
+            with self._lock:
+                self._redo, self._redo_unchecked = [], 0
 
     # --- Start and Stop ----------------------------------------------------------------------
 
@@ -263,6 +297,10 @@ class Service:
                     self._stop_event.wait(BUSY_POLL if self._busy() else self._idle_wait)
         finally:
             self._close_engines()
+            try:
+                self._combined.rewrite()  # redone transcripts not yet in the combined file
+            except Exception:
+                log.exception("Could not update the combined transcripts file")
             self._set_awake(False)
             self._set_state("stopped")
             log.info("Stopped")
@@ -288,16 +326,22 @@ class Service:
         if self._next_scan_at is None or now >= self._next_scan_at:
             self._next_scan_at = now + self._scan_interval
             self._scan()
-        self._set_awake(bool(self._pending))  # before transcribing, which can take minutes
+        self._set_awake(self._has_work())  # before transcribing, which can take minutes
         worked = self._collect()
         if self._output_retry_at is None or now >= self._output_retry_at:
             if self._dispatch():
                 worked = True
                 self._collect()  # an inline engine has already finished
         self._retire_surplus_engines()
-        self._set_awake(bool(self._pending))
+        self._set_awake(self._has_work())
         self._emit()
-        if self._combined.pdf_due(idle=not worked and not self._busy()):
+        idle = not worked and not self._busy()
+        if self._combined.rewrite_due(idle):
+            try:
+                self._combined.rewrite()
+            except Exception:
+                log.exception("Could not update the combined transcripts file")
+        if self._combined.pdf_due(idle=idle):
             try:
                 self._combined.write_pdf(self._stop_event.is_set)
             except Exception:
@@ -327,6 +371,7 @@ class Service:
         listing = ListingCache()
         pending: list[Recording] = []
         done: list[tuple[str, Path]] = []
+        done_recordings: list[tuple[Recording, Path]] = []
         seen: set[str] = set()
         for r in recordings:
             key = str(r.path)
@@ -334,6 +379,7 @@ class Service:
             status = transcript_status(self._rec, self._out, r, exists=listing.exists)
             if status.done:
                 done.append((r.rel, status.target))
+                done_recordings.append((r, status.target))
                 self._readiness.forget(key)
                 self._failures.remove(key)  # e.g. transcribed by hand after failing here
                 continue
@@ -346,6 +392,11 @@ class Service:
             self._failures.prune(keep=lambda path: path in seen or os.path.exists(path))
         with self._lock:
             self._pending = pending
+        if self._redo_on:
+            found = self._finder.update(done_recordings)
+            older = [(r, t) for r, t in found.older if (str(r.path), r.size, r.mtime_ns) not in self._redo_skipped]
+            with self._lock:
+                self._redo, self._redo_unchecked = older, found.unchecked
         try:
             added = self._combined.sync(done, self._stop_event.is_set)
             if added:
@@ -373,6 +424,30 @@ class Service:
             if verdict == UNREADABLE:
                 self._fail(current, UNREADABLE_REASON)
         return None
+
+    def _next_redo(self) -> tuple[Recording, Path] | None:
+        """The oldest transcript still made with older settings, with its recording."""
+        if not self._redo_on:
+            return None
+        in_progress = {str(s.rec.path) for s in self._slots if s.rec is not None}
+        for rec, target in list(self._redo):
+            key = str(rec.path)
+            if key in in_progress:
+                continue
+            try:
+                st = os.stat(rec.path)
+            except OSError:
+                self._drop_redo(rec)  # gone, or unreachable just now: the next scan sees
+                continue
+            if made_with_older_settings(target) is not True:  # redone or replaced meanwhile
+                self._finder.mark_current(target)
+                self._drop_redo(rec)
+                continue
+            return replace(rec, size=st.st_size, mtime_ns=st.st_mtime_ns), target
+        return None
+
+    def _has_work(self) -> bool:
+        return bool(self._pending) or (self._redo_on and bool(self._redo))
 
     # --- engines ---------------------------------------------------------------------------------
 
@@ -431,27 +506,35 @@ class Service:
             slot = self._idle_slot()
             if slot is None:
                 break
-            rec = self._next_ready()
+            rec, redo_target = self._next_ready(), None
             if rec is None:
-                break
+                found = self._next_redo()  # nothing new to do: redo an older transcript
+                if found is None:
+                    break
+                rec, redo_target = found
             worked = True
-            self._start(slot, rec)
+            self._start(slot, rec, redo_target)
         return worked
 
-    def _start(self, slot: _Slot, rec: Recording) -> None:
-        status = transcript_status(self._rec, self._out, rec)
-        if status.done:
-            self._drop(rec)
-            return
-        key = str(rec.path)
-        unsaved = self._unsaved.pop(key, None)
-        if unsaved and (unsaved.size, unsaved.mtime_ns) == (rec.size, rec.mtime_ns):
-            self._save(rec, unsaved.target, unsaved.text)  # finished earlier; only saving failed
-            return
+    def _start(self, slot: _Slot, rec: Recording, redo_target: Path | None = None) -> None:
+        if redo_target is None:
+            status = transcript_status(self._rec, self._out, rec)
+            if status.done:
+                self._drop(rec)
+                return
+            key = str(rec.path)
+            unsaved = self._unsaved.pop(key, None)
+            if unsaved and (unsaved.size, unsaved.mtime_ns) == (rec.size, rec.mtime_ns):
+                self._save(rec, unsaved.target, unsaved.text)  # finished earlier; only saving failed
+                return
+            target = status.target
+        else:
+            target = redo_target
         with self._lock:
-            slot.rec, slot.target, slot.started = rec, status.target, self._clock()
+            slot.rec, slot.target, slot.started = rec, target, self._clock()
+            slot.redo = redo_target is not None
         self._emit()
-        log.info("Transcribing %s", rec.rel)
+        log.info("Redoing %s (made with older settings)" if slot.redo else "Transcribing %s", rec.rel)
         wanted = self._wanted_threads
         if wanted is not None and hasattr(slot.engine, "set_cpu_threads"):
             slot.engine.set_cpu_threads(wanted)
@@ -478,10 +561,14 @@ class Service:
         return finished
 
     def _finish(self, slot: _Slot, result, exc: Exception | None) -> None:
-        rec, target, started = slot.rec, slot.target, slot.started
+        rec, target, started, redo = slot.rec, slot.target, slot.started, slot.redo
         with self._lock:
             slot.rec = slot.target = None
+            slot.redo = False
         key = str(rec.path)
+        if redo:
+            self._finish_redo(rec, target, started, slot.engine, result, exc)
+            return
         if exc is not None:
             if isinstance(exc, StopRequested):
                 log.info("Stopped during %s; it will be redone on the next Start", rec.rel)
@@ -535,7 +622,60 @@ class Service:
         self._failures.remove(str(rec.path))
         self._counter.increment()
         self._drop(rec)
+        self._finder.mark_current(target)
         self._combined.add(rec.rel, text)
+
+    # --- redoing a transcript made with older settings ----------------------------------------------
+
+    def _finish_redo(self, rec: Recording, target: Path, started: float, engine, result,
+                     exc: Exception | None) -> None:
+        if exc is not None:
+            if isinstance(exc, StopRequested):
+                log.info("Stopped while redoing %s; its earlier transcript is kept", rec.rel)
+                return
+            log.warning("Could not redo %s (%s); its earlier transcript is kept", rec.rel, exc)
+            self._skip_redo(rec)
+            return
+        if not self._unchanged(rec):
+            log.info("%s changed while it was being redone; looking again at the next scan", rec.rel)
+            self._drop_redo(rec)
+            return
+        took = self._clock() - started
+        self._eta.record(rec.path.suffix, rec.size, took)
+        if made_with_older_settings(target) is not True:  # replaced meanwhile: keep that one
+            self._finder.mark_current(target)
+            self._drop_redo(rec)
+            return
+        text = format_transcript(rec.rel, result.duration, self._now(), engine.model_name, result.segments)
+        try:
+            replace_transcript_atomically(target, text)
+        except OSError as exc:
+            reason = _save_problem_for_this_file(exc, target)
+            if reason:
+                log.warning("Could not save the redone %s (%s); its earlier transcript is kept", rec.rel, reason)
+                self._skip_redo(rec)
+                return
+            log.warning("Cannot write %s: %s; will try again", target, exc)
+            self._output_problem = TRANSCRIPTS_UNWRITABLE
+            self._output_retry_at = self._clock() + self._scan_interval
+            return
+        log.info("Redid %s: %.0f s of audio in %.1f s", rec.rel, result.duration, took)
+        self._output_problem = None
+        self._output_retry_at = None
+        self._counter.increment()
+        self._finder.mark_current(target)
+        self._drop_redo(rec)
+        self._combined.replace(rec.rel, text)
+
+    def _skip_redo(self, rec: Recording) -> None:
+        """Not tried again unless the recording changes (or the app restarts)."""
+        self._redo_skipped.add((str(rec.path), rec.size, rec.mtime_ns))
+        self._drop_redo(rec)
+
+    def _drop_redo(self, rec: Recording) -> None:
+        key = str(rec.path)
+        with self._lock:
+            self._redo = [(r, t) for r, t in self._redo if str(r.path) != key]
 
     # --- helpers ---------------------------------------------------------------------------------
 

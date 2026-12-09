@@ -1,4 +1,4 @@
 """Call Transcriber: local, offline transcription of call recordings."""
 
 APP_NAME = "Call Transcriber"
-__version__ = "1.2.0"
+__version__ = "1.2.1"

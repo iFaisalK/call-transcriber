@@ -203,6 +203,7 @@ class Controller(QObject):
             on_status=self._relay_status,
             workers=at_once,
             eta=self._eta,
+            redo_older=self.settings.redo_older,
             **self._service_options,
         )
         log.info("Start (accuracy %s, model %s, %d CPU cores: %d at once x %d cores)", spec.label,
@@ -386,6 +387,14 @@ class Controller(QObject):
         else:
             log.info("CPU cores set to %d (%d at once x %d cores)", threads, at_once, each)
         return None
+
+    def set_redo_older(self, on: bool) -> None:
+        """Redo transcripts made with older settings when there is nothing new. Applies at once."""
+        self.settings.redo_older = on
+        self._save()
+        if self._service is not None:
+            self._service.set_redo(on)
+        log.info("Redo transcripts made with older settings: %s", "on" if on else "off")
 
     def use_speed_result(self, chosen: SpeedResult, results=()) -> None:
         """Keep every measured speed (so the summary can show any count) and use the chosen one."""

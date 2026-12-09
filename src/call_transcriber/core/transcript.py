@@ -9,6 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
+from .. import __version__
+
 PARTIAL_SUFFIX = ".partial"
 _OWNER_PREFIX = "Recording: "
 
@@ -36,12 +38,14 @@ def format_transcript(
     transcribed_at: datetime,
     model: str,
     segments: Iterable[Segment],
+    app_version: str = __version__,
 ) -> str:
     lines = [
         _OWNER_PREFIX + recording_name.replace("\\", "/"),
         f"Length: {format_timestamp(duration)}",
         f"Transcribed: {transcribed_at:%Y-%m-%d %H:%M:%S}",
         f"Model: {model}",
+        f"App version: {app_version}",  # which transcription settings made it (see redo.py)
         "",
     ]
     body = [f"[{format_timestamp(s.start)}] {s.text.strip()}" for s in segments if s.text.strip()]
@@ -59,6 +63,45 @@ def transcript_owner(path: Path) -> str | None:
     if first.startswith(_OWNER_PREFIX):
         return first[len(_OWNER_PREFIX):]
     return None
+
+
+def read_header(path: Path) -> dict[str, str] | None:
+    """The header fields above the first blank line, or None if this app did not write the file
+    (or it cannot be read)."""
+    fields: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for number, raw in enumerate(handle):
+                line = raw.rstrip("\r\n")
+                if number == 0 and not line.startswith(_OWNER_PREFIX):
+                    return None
+                if not line or number > 20:
+                    break
+                name, _, value = line.partition(": ")
+                fields.setdefault(name, value)
+    except OSError:
+        return None
+    return fields or None
+
+
+def replace_transcript_atomically(target: Path, text: str) -> None:
+    """Swap in a redone transcript: write '<name>.partial', then replace the old one in a single
+    step, so readers see either the old transcript or the whole new one. On failure the old one
+    stays and no temporary file is left."""
+    target = Path(target)
+    temp = target.with_name(target.name + PARTIAL_SUFFIX)
+    try:
+        with open(temp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+    except BaseException:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
 
 
 def write_transcript_atomically(target: Path, text: str) -> None:
