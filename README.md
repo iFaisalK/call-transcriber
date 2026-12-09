@@ -332,8 +332,11 @@ Windows app after a silent install. On a staff PC it can be run as:
 
 1. Change `__version__` in `src/call_transcriber/__init__.py`.
 2. Commit, tag `vX.Y.Z` and push the tag. CI builds both installers and self-tests them.
-3. Download the two artifacts from the workflow run (kept for 14 days; each arrives as a zip),
-   unzip, and put the `.exe` and `.dmg` where staff collect them.
+3. Create the GitHub release for the tag (a draft is fine), then run the **Publish release**
+   workflow with the tag and the build run's ID
+   (`gh workflow run publish.yml -f tag=vX.Y.Z -f run_id=<run id>`). It attaches the `.exe` and
+   `.dmg` on GitHub's side and prints their SHA-256 checksums. The build's artifacts are also
+   kept for 14 days on the workflow run.
 
 The Windows installer installs per user, so upgrades are just running the new installer
 (it closes a running copy first).

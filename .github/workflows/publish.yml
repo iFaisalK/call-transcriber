@@ -1,0 +1,38 @@
+name: Publish release
+
+# Attaches the installers from a finished build run to its GitHub release. The files are copied
+# on GitHub's side, so nothing large passes through a maintainer's connection. Create the
+# release first (it may be a draft), then run this from the Actions tab or with:
+#   gh workflow run publish.yml -f tag=v1.2.1 -f run_id=<build run id>
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v1.2.1 (the release must already exist)"
+        required: true
+      run_id:
+        description: "ID of the build run whose installers are attached"
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - name: Download the installers from the build run
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir dist
+
+      - name: Attach them to the release
+        run: |
+          mapfile -t files < <(find dist -type f \( -name '*.exe' -o -name '*.dmg' \) | sort)
+          if [ "${#files[@]}" -eq 0 ]; then echo "No installers found in run $RUN_ID"; exit 1; fi
+          sha256sum "${files[@]}"
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
